@@ -230,6 +230,11 @@ export function SitesView({ adminData, now, reload, notify }) {
     [monitors],
   );
 
+  const hasDuplicates = useMemo(
+    () => sites.some((site) => Boolean(site.duplicateGroup)),
+    [sites],
+  );
+
   async function testSite(site) {
     if (site.provider === "cpr" && site.boundMonitorCount === 0) {
       setCprTestSite(site);
@@ -264,11 +269,24 @@ export function SitesView({ adminData, now, reload, notify }) {
     }
   }
 
-  async function extractSite(monitor) {
-    setBusyId(`ext:${monitor.id}`);
+  async function extractAllLegacy() {
+    setBusyId("ext-all");
     try {
-      const res = await api.extractSiteFromMonitor(monitor.id);
-      notify("success", `已提取为站点「${res.site.name}」并完成绑定`);
+      const res = await api.extractLegacySites();
+      notify("success", `已为 ${res.boundMonitorCount} 个监控绑定站点（新建 ${res.createdCount} 个，复用 ${res.reusedCount} 个）`);
+      await reload();
+    } catch (error) {
+      notify("error", error.message);
+    } finally {
+      setBusyId("");
+    }
+  }
+
+  async function mergeDuplicates() {
+    setBusyId("merge-dup");
+    try {
+      const res = await api.mergeDuplicateSites();
+      notify("success", `已合并 ${res.mergedGroups} 组重复站点，清理 ${res.removedCount} 个重复项`);
       await reload();
     } catch (error) {
       notify("error", error.message);
@@ -293,31 +311,51 @@ export function SitesView({ adminData, now, reload, notify }) {
 
       {legacyMonitors.length > 0 && (
         <div className="rounded-xl border border-[var(--warn)]/30 bg-[var(--warn-soft)] p-4">
-          <div className="flex items-start gap-2.5">
-            <Unlink size={16} className="mt-0.5 shrink-0 text-[var(--warn)]" />
-            <div className="min-w-0 flex-1 space-y-2">
-              <div>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Unlink size={16} className="mt-0.5 shrink-0 text-[var(--warn)]" />
+              <div className="min-w-0">
                 <h2 className="text-xs font-semibold text-[var(--ink)]">
                   发现 {legacyMonitors.length} 个监控仍使用独立连接配置
                 </h2>
                 <p className="mt-0.5 text-xs text-[var(--ink-2)]">
-                  可将旧版任务中的地址与密文凭据一键提取为可复用站点，无需重新输入密钥。
+                  自动按站点地址与密钥去重归并，相同连接只生成一个可复用站点，无需重新输入密钥。
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2">
-                {legacyMonitors.map((monitor) => (
-                  <Button
-                    key={monitor.id}
-                    size="xs"
-                    variant="outline"
-                    busy={busyId === `ext:${monitor.id}`}
-                    onClick={() => extractSite(monitor)}
-                  >
-                    提取「{monitor.name}」为站点
-                  </Button>
-                ))}
-              </div>
             </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="shrink-0"
+              busy={busyId === "ext-all"}
+              onClick={extractAllLegacy}
+            >
+              一键提取并合并旧连接
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {hasDuplicates && (
+        <div className="rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)] p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <h2 className="text-xs font-semibold text-[var(--ink)]">
+                检测到配置完全相同的重复站点
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--ink-2)]">
+                可以将后端类型、地址、认证方式与密钥相同的站点自动合并，并无缝重绑关联监控。
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="primary"
+              className="shrink-0"
+              busy={busyId === "merge-dup"}
+              onClick={mergeDuplicates}
+            >
+              一键合并重复站点
+            </Button>
           </div>
         </div>
       )}
@@ -363,6 +401,9 @@ export function SitesView({ adminData, now, reload, notify }) {
                       <Badge variant="outline">
                         {site.authType === "jwt" ? "管理员 JWT" : "API Key"}
                       </Badge>
+                      {site.duplicateGroup && (
+                        <Badge variant="warning">重复配置</Badge>
+                      )}
                       {site.authSecretInvalid ? (
                         <Badge variant="destructive">
                           <AlertTriangle size={11} /> 密钥解密失败

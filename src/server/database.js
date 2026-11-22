@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 
 const DEFAULT_MONITOR_CONFIG = Object.freeze({
   siteId: null,
+  icon: "auto",
   provider: "sub2api",
   baseUrl: "",
   authType: "apiKey",

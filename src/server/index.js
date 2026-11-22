@@ -151,6 +151,7 @@ function publicDashboard() {
   const monitors = configStore.listPublic({ enabledOnly: true }).map((monitor) => ({
     id: monitor.id,
     name: monitor.name,
+    icon: monitor.icon || "auto",
     sourceAccountId: monitor.sourceAccountId,
     monitorWindows: monitor.monitorWindows,
     pollIntervalSeconds: monitor.pollIntervalSeconds,
@@ -408,6 +409,24 @@ async function apiRoute(request, response, url) {
     emitUpdate("sites", { siteId: site.id });
     return sendData(response, site, 201);
   }
+  if (request.method === "POST" && url.pathname === "/api/sites/extract-legacy") {
+    const result = configStore.extractAllLegacySites();
+    database.addAudit("info", "site.legacy_extracted", "Legacy inline connections extracted to sites", {
+      createdCount: result.createdCount,
+      reusedCount: result.reusedCount,
+      boundMonitorCount: result.boundMonitorCount,
+    });
+    emitUpdate("sites", {});
+    emitUpdate("config", { monitorId: null, data: null });
+    return sendData(response, result);
+  }
+  if (request.method === "POST" && url.pathname === "/api/sites/merge-duplicates") {
+    const result = configStore.mergeDuplicateSites();
+    database.addAudit("info", "site.merged", "Duplicate sites merged", result);
+    emitUpdate("sites", {});
+    emitUpdate("config", { monitorId: null, data: null });
+    return sendData(response, result);
+  }
   const siteMatch = url.pathname.match(/^\/api\/sites\/([^/]+)(?:\/(test))?$/);
   if (siteMatch) {
     const siteId = decodeURIComponent(siteMatch[1]);
@@ -482,6 +501,24 @@ async function apiRoute(request, response, url) {
     });
     emitUpdate("notifications", { channelId: channel.id });
     return sendData(response, channel, 201);
+  }
+  if (request.method === "POST" && url.pathname === "/api/notification-channels/extract-legacy") {
+    const result = configStore.extractLegacyNotificationChannels();
+    database.addAudit("info", "notification_channel.legacy_extracted", "Legacy inline notifications extracted to channels", {
+      createdCount: result.createdCount,
+      reusedCount: result.reusedCount,
+      updatedMonitorCount: result.updatedMonitorCount,
+    });
+    emitUpdate("notifications", {});
+    emitUpdate("config", { monitorId: null, data: null });
+    return sendData(response, result);
+  }
+  if (request.method === "POST" && url.pathname === "/api/notification-channels/merge-duplicates") {
+    const result = configStore.mergeDuplicateNotificationChannels();
+    database.addAudit("info", "notification_channel.merged", "Duplicate notification channels merged", result);
+    emitUpdate("notifications", {});
+    emitUpdate("config", { monitorId: null, data: null });
+    return sendData(response, result);
   }
   const channelMatch = url.pathname.match(/^\/api\/notification-channels\/([^/]+)(?:\/(test))?$/);
   if (channelMatch) {

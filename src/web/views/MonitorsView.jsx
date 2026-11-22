@@ -18,6 +18,7 @@ import { api } from "../api.js";
 import { friendlyTime, relative, seconds as formatSeconds } from "../format.js";
 import { accountState } from "../status.js";
 import { cn } from "../lib/cn.js";
+import { BRAND_ICON_OPTIONS, BrandIcon, resolveBrandIcon } from "../components/BrandIcons.jsx";
 import { QuotaEstimatePanel, SubscriberListPanel } from "../components/QuotaPanels.jsx";
 import {
   AccountAvatar,
@@ -87,6 +88,7 @@ function initialMonitorForm(monitor) {
   return {
     ...monitor,
     siteId: monitor.siteId || "",
+    icon: monitor.icon || "auto",
     provider: monitor.provider || "sub2api",
     authSecret: "",
     telegramBotToken: "",
@@ -179,6 +181,45 @@ function AdminSubscribersBlock({ monitor }) {
 }
 
 const CHANNEL_TYPE_LABEL = { telegram: "Telegram", bark: "Bark", email: "邮件", webhook: "Webhook" };
+const BRAND_PICKER_COLOR = {
+  codex: "text-[#18181b] dark:text-[#fafafa]",
+  claude: "text-[#d97757]",
+  antigravity: "text-[#2563eb] dark:text-[#60a5fa]",
+};
+
+function BrandIconPicker({ value = "auto", onChange, name = "" }) {
+  const autoResolved = resolveBrandIcon("auto", name);
+  return (
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="radiogroup" aria-label="品牌图标">
+      {BRAND_ICON_OPTIONS.map((option) => {
+        const active = (value || "auto") === option.value;
+        const previewBrand = option.value === "auto" ? autoResolved : option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            onClick={() => onChange(option.value)}
+            className={cn(
+              "flex min-w-0 items-center gap-2 rounded-lg border px-2.5 py-2 text-xs font-medium transition-all",
+              active
+                ? "border-[var(--ink)] bg-[var(--surface-muted)]/70 text-[var(--ink)] shadow-2xs"
+                : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]",
+            )}
+          >
+            <BrandIcon
+              brand={previewBrand}
+              size={16}
+              className={cn("shrink-0", BRAND_PICKER_COLOR[previewBrand] || BRAND_PICKER_COLOR.codex)}
+            />
+            <span className="truncate">{option.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 function NotificationChannelChecklist({ channels, selectedIds, onChange, onManageChannels }) {
   function toggle(id) {
@@ -256,6 +297,7 @@ function CreateMonitorDialog({ open, sites, channels, defaultIndex, onClose, onC
   const defaultChannelIds = channels.filter((c) => c.isDefault).map((c) => c.id);
 
   const [name, setName] = useState(`Codex 账号 ${defaultIndex}`);
+  const [icon, setIcon] = useState("auto");
   const [siteId, setSiteId] = useState(defaultSite?.id || "");
   const [sourceAccountId, setSourceAccountId] = useState("");
   const [monitorWindows, setMonitorWindows] = useState(["7d"]);
@@ -273,6 +315,7 @@ function CreateMonitorDialog({ open, sites, channels, defaultIndex, onClose, onC
     try {
       const payload = {
         name,
+        icon,
         siteId: siteId || null,
         provider: activeSite?.provider || "sub2api",
         sourceAccountId: sourceAccountId.trim() || null,
@@ -318,6 +361,10 @@ function CreateMonitorDialog({ open, sites, channels, defaultIndex, onClose, onC
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
+        </Field>
+
+        <Field label="品牌图标" hint="自动模式下按名称识别 Claude / 反重力，默认显示 Codex (GPT)。">
+          <BrandIconPicker value={icon} onChange={setIcon} name={name} />
         </Field>
 
         <Field
@@ -565,6 +612,10 @@ function MonitorEditorDrawer({
             <div className="space-y-4">
               <Field label="任务名称" htmlFor="ed-name">
                 <Input id="ed-name" maxLength={80} value={form.name || ""} onChange={(e) => update("name", e.target.value)} />
+              </Field>
+
+              <Field label="品牌图标" hint="自动模式下按名称识别 Claude / 反重力，默认显示 Codex (GPT)。">
+                <BrandIconPicker value={form.icon || "auto"} onChange={(value) => update("icon", value)} name={form.name} />
               </Field>
 
               <Field
@@ -1008,9 +1059,26 @@ function MonitorEditorDrawer({
                       旧版任务内联通知配置（向后兼容）
                     </summary>
                     <div className="mt-3 space-y-2.5 text-xs">
-                      <p className="text-[var(--ink-3)]">
-                        此任务保留了旧版内联配置；推荐改用上方独立「通知渠道」管理并关闭此处开关。
-                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[var(--ink-3)]">
+                          此任务保留了旧版内联配置；可一键提取为可复用渠道。
+                        </p>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          busy={busy === "ext-notify"}
+                          onClick={async () => {
+                            const res = await run(
+                              "ext-notify",
+                              () => api.extractLegacyNotificationChannels(),
+                              (data) => `已迁移 ${data.updatedMonitorCount} 个监控的通知配置`,
+                            );
+                            if (res) await reload();
+                          }}
+                        >
+                          提取为可复用通知渠道
+                        </Button>
+                      </div>
                       {form.notifyTelegramEnabled && (
                         <div className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5">
                           <ToggleRow checked={form.notifyTelegramEnabled} onChange={(v) => update("notifyTelegramEnabled", v)} label="旧版 Telegram" />
@@ -1317,7 +1385,7 @@ export function MonitorsView({ adminData, publicMonitors = [], events, now, relo
               <Card key={monitor.id} className={cn(!monitor.enabled && "opacity-80")}>
                 <CardHeader className="pb-3">
                   <div className="flex min-w-0 items-center gap-3">
-                    <AccountAvatar id={monitor.id} name={monitor.name} size="md" />
+                    <AccountAvatar icon={monitor.icon} name={monitor.name} size="md" />
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <h3 className="truncate text-sm font-semibold text-[var(--ink)]">{monitor.name}</h3>

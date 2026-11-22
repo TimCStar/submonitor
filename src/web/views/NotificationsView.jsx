@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Bell, BellRing, Mail, Pencil, Plus, Send, Smartphone, Trash2, Webhook } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Bell, BellRing, Mail, Pencil, Plus, Send, Smartphone, Trash2, Unlink, Webhook } from "lucide-react";
 import { api } from "../api.js";
 import { cn } from "../lib/cn.js";
 import {
@@ -202,7 +202,7 @@ function ChannelDialog({ open, initial, onClose, onSaved, notify }) {
       <form id="channel-editor-form" className="space-y-4" onSubmit={submit}>
         {!isEdit && (
           <Field label="渠道类型">
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {CHANNEL_TYPES.map((item) => {
                 const Icon = item.icon;
                 const active = form.type === item.value;
@@ -212,16 +212,16 @@ function ChannelDialog({ open, initial, onClose, onSaved, notify }) {
                     type="button"
                     onClick={() => update("type", item.value)}
                     className={cn(
-                      "flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-all",
+                      "flex min-w-0 items-start gap-2.5 rounded-xl border p-2.5 text-left transition-all",
                       active
                         ? "border-[var(--ink)] bg-[var(--surface-muted)]/60"
                         : "border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-strong)]",
                     )}
                   >
                     <Icon size={15} className={cn("mt-0.5 shrink-0", active ? "text-[var(--ink)]" : "text-[var(--ink-3)]")} />
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="text-xs font-semibold text-[var(--ink)]">{item.label}</div>
-                      <div className="mt-0.5 text-[11px] text-[var(--ink-3)] line-clamp-1">{item.hint}</div>
+                      <div className="mt-0.5 truncate text-[11px] text-[var(--ink-3)]">{item.hint}</div>
                     </div>
                   </button>
                 );
@@ -300,8 +300,8 @@ function ChannelDialog({ open, initial, onClose, onSaved, notify }) {
 
         {form.type === "email" && (
           <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3.5">
-            <div className="grid grid-cols-3 gap-3">
-              <Field label="SMTP 服务器" htmlFor="ch-smtp-host" className="col-span-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <Field label="SMTP 服务器" htmlFor="ch-smtp-host" className="sm:col-span-2">
                 <Input
                   id="ch-smtp-host"
                   required
@@ -455,8 +455,44 @@ function ChannelDialog({ open, initial, onClose, onSaved, notify }) {
 
 export function NotificationsView({ adminData, reload, notify }) {
   const channels = adminData?.notificationChannels || [];
+  const monitors = adminData?.monitors || [];
   const [editing, setEditing] = useState(null);
   const [busyId, setBusyId] = useState("");
+
+  const legacyNotifyCount = useMemo(
+    () => monitors.filter((monitor) => monitor.hasLegacyInlineNotify).length,
+    [monitors],
+  );
+  const hasDuplicates = useMemo(
+    () => channels.some((channel) => Boolean(channel.duplicateGroup)),
+    [channels],
+  );
+
+  async function extractAllLegacy() {
+    setBusyId("ext-legacy");
+    try {
+      const res = await api.extractLegacyNotificationChannels();
+      notify("success", `已迁移 ${res.updatedMonitorCount} 个监控的通知配置（新建 ${res.createdCount} 个，复用 ${res.reusedCount} 个渠道）`);
+      await reload();
+    } catch (error) {
+      notify("error", error.message);
+    } finally {
+      setBusyId("");
+    }
+  }
+
+  async function mergeDuplicates() {
+    setBusyId("merge-dup");
+    try {
+      const res = await api.mergeDuplicateNotificationChannels();
+      notify("success", `已合并 ${res.mergedGroups} 组重复渠道，清理 ${res.removedCount} 个重复项`);
+      await reload();
+    } catch (error) {
+      notify("error", error.message);
+    } finally {
+      setBusyId("");
+    }
+  }
 
   async function toggleEnabled(channel) {
     setBusyId(`toggle:${channel.id}`);
@@ -514,6 +550,57 @@ export function NotificationsView({ adminData, reload, notify }) {
         </Button>
       </header>
 
+      {legacyNotifyCount > 0 && (
+        <div className="rounded-xl border border-[var(--warn)]/30 bg-[var(--warn-soft)] p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Unlink size={16} className="mt-0.5 shrink-0 text-[var(--warn)]" />
+              <div className="min-w-0">
+                <h2 className="text-xs font-semibold text-[var(--ink)]">
+                  发现 {legacyNotifyCount} 个监控包含旧版内联通知配置
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--ink-2)]">
+                  可自动提取 Telegram / Bark / 邮件配置并去重合并为独立渠道，原启用的渠道将自动绑定到对应监控且清除旧内联开关。
+                </p>
+              </div>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="shrink-0"
+              busy={busyId === "ext-legacy"}
+              onClick={extractAllLegacy}
+            >
+              一键提取并合并旧通知渠道
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {hasDuplicates && (
+        <div className="rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)] p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <h2 className="text-xs font-semibold text-[var(--ink)]">
+                检测到配置完全相同的重复通知渠道
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--ink-2)]">
+                合并后会自动保留主渠道并将所有监控绑定归并到同一渠道，避免重复推送。
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="primary"
+              className="shrink-0"
+              busy={busyId === "merge-dup"}
+              onClick={mergeDuplicates}
+            >
+              一键合并重复渠道
+            </Button>
+          </div>
+        </div>
+      )}
+
       {!channels.length ? (
         <EmptyState
           icon={Bell}
@@ -542,6 +629,7 @@ export function NotificationsView({ adminData, reload, notify }) {
                         <div className="flex items-center gap-1.5">
                           <h3 className="truncate text-sm font-semibold text-[var(--ink)]">{channel.name}</h3>
                           {channel.isDefault && <Badge variant="info" className="text-[10px]">默认</Badge>}
+                          {channel.duplicateGroup && <Badge variant="warning" className="text-[10px]">重复</Badge>}
                         </div>
                         <p className="mt-0.5 text-[11px] text-[var(--ink-3)]">{typeMeta.label}</p>
                       </div>

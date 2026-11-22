@@ -3,6 +3,7 @@ import { DEFAULT_MONITOR_CONFIG } from "./database.js";
 
 const MONITOR_WINDOWS = new Set(["5h", "7d", "primary", "secondary"]);
 const RESET_WINDOWS = new Set(["daily", "weekly", "monthly"]);
+const MONITOR_ICONS = new Set(["auto", "codex", "claude", "antigravity"]);
 const CHANNEL_TYPES = new Set(["telegram", "bark", "email", "webhook"]);
 const NOTIFY_EVENTS = new Set(["reset", "usage_alert", "exhausted", "action_failure"]);
 const DEFAULT_NOTIFY_EVENTS = ["reset", "usage_alert", "exhausted", "action_failure"];
@@ -35,6 +36,14 @@ function providerName(value) {
     throw new Error("provider must be sub2api or cpr");
   }
   return provider;
+}
+
+function monitorIcon(value) {
+  const icon = String(value || "auto").trim().toLowerCase();
+  if (!MONITOR_ICONS.has(icon)) {
+    throw new Error("icon must be auto, codex, claude, or antigravity");
+  }
+  return icon;
 }
 
 function accountId(value, name, provider) {
@@ -316,7 +325,12 @@ export class ConfigStore {
     const notificationChannelIds = (Array.isArray(safe.notificationChannelIds) ? safe.notificationChannelIds : [])
       .filter((id) => channelIdsSet.has(id));
     const hasLegacyInlineNotify = Boolean(
-      safe.notifyTelegramEnabled || safe.notifyBarkEnabled || safe.notifyEmailEnabled,
+      safe.notifyTelegramEnabled
+      || safe.notifyBarkEnabled
+      || safe.notifyEmailEnabled
+      || (telegramBotTokenCipher && safe.telegramChatId)
+      || barkKeyCipher
+      || (safe.emailSmtpHost && safe.emailTo),
     );
     return {
       ...safe,
@@ -422,6 +436,7 @@ export class ConfigStore {
     const next = {
       ...current,
       siteId,
+      icon: monitorIcon(input.icon ?? current.icon ?? "auto"),
       provider,
       name: normalizeName(input.name ?? current.name),
       baseUrl: boundSite ? boundSite.baseUrl : normalizeBaseUrl(input.baseUrl),
@@ -610,7 +625,23 @@ export class ConfigStore {
 
   /* ---------- Sites ---------- */
 
-  toSitePublic(site, boundMonitorIds = null) {
+  siteFingerprint(siteOrConfig) {
+    if (!siteOrConfig?.baseUrl || !siteOrConfig?.authSecretCipher) return null;
+    try {
+      const secret = this.secretBox.decrypt(siteOrConfig.authSecretCipher);
+      if (!secret) return null;
+      return JSON.stringify([
+        siteOrConfig.provider || "sub2api",
+        siteOrConfig.baseUrl,
+        siteOrConfig.authType === "jwt" ? "jwt" : "apiKey",
+        secret,
+      ]);
+    } catch {
+      return null;
+    }
+  }
+
+  toSitePublic(site, boundMonitorIds = null, duplicateGroup = null) {
     if (!site) return null;
     const idsList = boundMonitorIds ?? this.database.listMonitors()
       .filter((monitor) => monitor.siteId === site.id)
@@ -626,6 +657,7 @@ export class ConfigStore {
       authSecretInvalid: this.isInvalidCipher(site.authSecretCipher),
       boundMonitorIds: idsList,
       boundMonitorCount: idsList.length,
+      duplicateGroup,
       createdAt: site.createdAt,
       updatedAt: site.updatedAt,
     };
@@ -638,7 +670,27 @@ export class ConfigStore {
       if (!boundMap.has(monitor.siteId)) boundMap.set(monitor.siteId, []);
       boundMap.get(monitor.siteId).push(monitor.id);
     }
-    return this.database.listSites().map((site) => this.toSitePublic(site, boundMap.get(site.id) || []));
+    const sites = this.database.listSites();
+    const fpCounts = new Map();
+    const fps = new Map();
+    for (const site of sites) {
+      const fp = this.siteFingerprint(site);
+      fps.set(site.id, fp);
+      if (fp) fpCounts.set(fp, (fpCounts.get(fp) || 0) + 1);
+    }
+    const groupNumbers = new Map();
+    let nextGroup = 1;
+    for (const [fp, count] of fpCounts) {
+      if (count >= 2) {
+        groupNumbers.set(fp, nextGroup);
+        nextGroup += 1;
+      }
+    }
+    return sites.map((site) => {
+      const fp = fps.get(site.id);
+      const dupGroup = fp ? (groupNumbers.get(fp) || null) : null;
+      return this.toSitePublic(site, boundMap.get(site.id) || [], dupGroup);
+    });
   }
 
   getSitePrivate(id) {
@@ -660,6 +712,11 @@ export class ConfigStore {
     const secret = String(input.authSecret || "").trim();
     if (!secret) throw new Error("authSecret is required when creating a site");
     const note = normalizeNote(input.note);
+    const fingerprint = JSON.stringify([provider, baseUrl, authType, secret]);
+    const duplicate = this.database.listSites().find((site) => this.siteFingerprint(site) === fingerprint);
+    if (duplicate) {
+      throw new Error(`已存在配置完全相同的站点「${duplicate.name}」，请直接复用该站点`);
+    }
     const authSecretCipher = this.secretBox.encrypt(secret);
     this.secretBox.decrypt(authSecretCipher);
     return this.toSitePublic(this.database.saveSite({
@@ -726,26 +783,152 @@ export class ConfigStore {
       throw new Error("该监控任务尚未配置完整的连接信息，无法提取为站点");
     }
     this.secretBox.decrypt(current.authSecretCipher);
-    const fallbackName = current.name || current.baseUrl.replace(/^https?:\/\//, "");
-    const siteName = normalizeName(name || fallbackName);
-    const site = this.database.saveSite({
-      id: crypto.randomUUID(),
-      name: siteName,
-      provider: current.provider || "sub2api",
-      baseUrl: current.baseUrl,
-      authType: current.authType === "jwt" ? "jwt" : "apiKey",
-      authSecretCipher: current.authSecretCipher,
-      note: "",
-    });
+    const fp = this.siteFingerprint(current);
+    const existingSite = fp
+      ? this.database.listSites().find((site) => this.siteFingerprint(site) === fp)
+      : null;
+    let site = existingSite;
+    const reused = Boolean(existingSite);
+    if (!site) {
+      const fallbackName = current.name || current.baseUrl.replace(/^https?:\/\//, "");
+      const siteName = normalizeName(name || fallbackName);
+      site = this.database.saveSite({
+        id: crypto.randomUUID(),
+        name: siteName,
+        provider: current.provider || "sub2api",
+        baseUrl: current.baseUrl,
+        authType: current.authType === "jwt" ? "jwt" : "apiKey",
+        authSecretCipher: current.authSecretCipher,
+        note: "",
+      });
+    }
     this.database.saveMonitor(monitorId, {
       ...current,
       siteId: site.id,
       authSecretCipher: "",
     });
     return {
-      site: this.toSitePublic(site, [monitorId]),
+      site: this.toSitePublic(site),
       monitor: this.getPublic(monitorId),
+      reused,
     };
+  }
+
+  extractAllLegacySites() {
+    const legacyMonitors = this.database.listMonitors()
+      .filter((monitor) => !monitor.siteId && monitor.baseUrl && monitor.authSecretCipher);
+    const sitesByFp = new Map();
+    for (const site of this.database.listSites()) {
+      const fp = this.siteFingerprint(site);
+      if (fp && !sitesByFp.has(fp)) sitesByFp.set(fp, site);
+    }
+
+    const grouped = new Map();
+    for (const monitor of legacyMonitors) {
+      const fp = this.siteFingerprint(monitor);
+      if (!fp) continue;
+      if (!grouped.has(fp)) grouped.set(fp, []);
+      grouped.get(fp).push(monitor);
+    }
+
+    let createdCount = 0;
+    const reusedIds = new Set();
+    let boundMonitorCount = 0;
+    for (const [fp, monitors] of grouped) {
+      let site = sitesByFp.get(fp);
+      if (site) {
+        reusedIds.add(site.id);
+      } else {
+        const first = monitors[0];
+        let defaultName = first.name;
+        if (monitors.length > 1) {
+          try {
+            const host = new URL(first.baseUrl).host;
+            defaultName = `${(first.provider || "sub2api").toUpperCase()} · ${host}`;
+          } catch {
+            defaultName = first.name;
+          }
+        }
+        site = this.database.saveSite({
+          id: crypto.randomUUID(),
+          name: normalizeName(String(defaultName || "Site").slice(0, 80)),
+          provider: first.provider || "sub2api",
+          baseUrl: first.baseUrl,
+          authType: first.authType === "jwt" ? "jwt" : "apiKey",
+          authSecretCipher: first.authSecretCipher,
+          note: "",
+        });
+        sitesByFp.set(fp, site);
+        createdCount += 1;
+      }
+
+      for (const monitor of monitors) {
+        this.database.saveMonitor(monitor.id, {
+          ...monitor,
+          siteId: site.id,
+          authSecretCipher: "",
+        });
+        boundMonitorCount += 1;
+      }
+    }
+
+    return {
+      createdCount,
+      reusedCount: reusedIds.size,
+      boundMonitorCount,
+      sites: this.listSitesPublic(),
+    };
+  }
+
+  mergeDuplicateSites() {
+    const monitors = this.database.listMonitors();
+    const boundCounts = new Map();
+    for (const monitor of monitors) {
+      if (monitor.siteId) boundCounts.set(monitor.siteId, (boundCounts.get(monitor.siteId) || 0) + 1);
+    }
+
+    const grouped = new Map();
+    for (const site of this.database.listSites()) {
+      const fp = this.siteFingerprint(site);
+      if (!fp) continue;
+      if (!grouped.has(fp)) grouped.set(fp, []);
+      grouped.get(fp).push(site);
+    }
+
+    let mergedGroups = 0;
+    let removedCount = 0;
+    let reboundMonitorCount = 0;
+    for (const list of grouped.values()) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => {
+        const countDiff = (boundCounts.get(b.id) || 0) - (boundCounts.get(a.id) || 0);
+        if (countDiff !== 0) return countDiff;
+        return String(a.createdAt).localeCompare(String(b.createdAt));
+      });
+      const primary = list[0];
+      let note = primary.note || "";
+      const duplicateIds = new Set();
+      for (const dup of list.slice(1)) {
+        if (!note && dup.note) note = dup.note;
+        duplicateIds.add(dup.id);
+      }
+      if (note !== (primary.note || "")) {
+        this.database.saveSite({ ...primary, note });
+      }
+      for (const monitor of monitors) {
+        if (monitor.siteId && duplicateIds.has(monitor.siteId)) {
+          this.database.saveMonitor(monitor.id, { ...monitor, siteId: primary.id, authSecretCipher: "" });
+          reboundMonitorCount += 1;
+        }
+      }
+      for (const dupId of duplicateIds) {
+        this.database.deleteSite(dupId);
+        removedCount += 1;
+      }
+      mergedGroups += 1;
+    }
+
+    return { mergedGroups, removedCount, reboundMonitorCount };
   }
 
   /* ---------- Connection Templates (Legacy Alias over Sites) ---------- */
@@ -796,7 +979,50 @@ export class ConfigStore {
 
   /* ---------- Notification Channels ---------- */
 
-  toNotificationChannelPublic(channel, boundMonitorIds = null) {
+  channelFingerprint(type, cfg = {}) {
+    if (type === "telegram") {
+      return JSON.stringify(["telegram", String(cfg.chatId || "").trim(), String(cfg.botToken || "")]);
+    }
+    if (type === "bark") {
+      return JSON.stringify([
+        "bark",
+        String(cfg.server || "").trim(),
+        String(cfg.group || "SubMonitor").trim() || "SubMonitor",
+        String(cfg.key || ""),
+      ]);
+    }
+    if (type === "email") {
+      return JSON.stringify([
+        "email",
+        String(cfg.smtpHost || "").trim(),
+        Number(cfg.smtpPort || 465),
+        String(cfg.smtpUser || "").trim(),
+        String(cfg.smtpPass || ""),
+        String(cfg.from || "").trim(),
+        String(cfg.to || "").trim(),
+      ]);
+    }
+    if (type === "webhook") {
+      return JSON.stringify([
+        "webhook",
+        String(cfg.url || "").trim(),
+        String(cfg.format || "json").toLowerCase(),
+        String(cfg.secret || ""),
+      ]);
+    }
+    return null;
+  }
+
+  safeChannelFingerprint(channel) {
+    try {
+      const decrypted = this.decryptChannel(channel);
+      return this.channelFingerprint(channel.type, decrypted.config);
+    } catch {
+      return null;
+    }
+  }
+
+  toNotificationChannelPublic(channel, boundMonitorIds = null, duplicateGroup = null) {
     if (!channel) return null;
     const idsList = boundMonitorIds ?? this.database.listMonitors()
       .filter((monitor) => Array.isArray(monitor.notificationChannelIds) && monitor.notificationChannelIds.includes(channel.id))
@@ -844,6 +1070,7 @@ export class ConfigStore {
       config: publicConfig,
       boundMonitorIds: idsList,
       boundMonitorCount: idsList.length,
+      duplicateGroup,
       createdAt: channel.createdAt,
       updatedAt: channel.updatedAt,
     };
@@ -857,8 +1084,219 @@ export class ConfigStore {
         boundMap.get(channelId).push(monitor.id);
       }
     }
-    return this.database.listNotificationChannels()
-      .map((channel) => this.toNotificationChannelPublic(channel, boundMap.get(channel.id) || []));
+    const channels = this.database.listNotificationChannels();
+    const fpCounts = new Map();
+    const fps = new Map();
+    for (const ch of channels) {
+      const fp = this.safeChannelFingerprint(ch);
+      fps.set(ch.id, fp);
+      if (fp) fpCounts.set(fp, (fpCounts.get(fp) || 0) + 1);
+    }
+    const groupNumbers = new Map();
+    let nextGroup = 1;
+    for (const [fp, count] of fpCounts) {
+      if (count >= 2) {
+        groupNumbers.set(fp, nextGroup);
+        nextGroup += 1;
+      }
+    }
+    return channels.map((channel) => {
+      const fp = fps.get(channel.id);
+      const dupGroup = fp ? (groupNumbers.get(fp) || null) : null;
+      return this.toNotificationChannelPublic(channel, boundMap.get(channel.id) || [], dupGroup);
+    });
+  }
+
+  extractLegacyNotificationChannels() {
+    const monitors = this.database.listMonitors();
+    const channelsByFp = new Map();
+    for (const ch of this.database.listNotificationChannels()) {
+      const fp = this.safeChannelFingerprint(ch);
+      if (fp && !channelsByFp.has(fp)) channelsByFp.set(fp, ch);
+    }
+
+    let createdCount = 0;
+    const reusedIds = new Set();
+    let updatedMonitorCount = 0;
+
+    const ensureChannel = (fp, payload) => {
+      const existing = channelsByFp.get(fp);
+      if (existing) {
+        reusedIds.add(existing.id);
+        return existing;
+      }
+      const created = this.database.saveNotificationChannel({
+        id: crypto.randomUUID(),
+        name: normalizeName(String(payload.name).slice(0, 80)),
+        type: payload.type,
+        enabled: true,
+        isDefault: false,
+        events: [...DEFAULT_NOTIFY_EVENTS],
+        config: payload.config,
+      });
+      channelsByFp.set(fp, created);
+      createdCount += 1;
+      return created;
+    };
+
+    for (const monitor of monitors) {
+      const hasLegacyData = Boolean(
+        monitor.notifyTelegramEnabled
+        || monitor.notifyBarkEnabled
+        || monitor.notifyEmailEnabled
+        || (monitor.telegramBotTokenCipher && monitor.telegramChatId)
+        || monitor.barkKeyCipher
+        || (monitor.emailSmtpHost && monitor.emailTo),
+      );
+      if (!hasLegacyData) continue;
+
+      const nextChannelIds = [...(monitor.notificationChannelIds || [])];
+
+      if (monitor.telegramBotTokenCipher && monitor.telegramChatId) {
+        try {
+          const botToken = this.secretBox.decrypt(monitor.telegramBotTokenCipher);
+          const fp = this.channelFingerprint("telegram", { chatId: monitor.telegramChatId, botToken });
+          const ch = ensureChannel(fp, {
+            type: "telegram",
+            name: `Telegram · ${monitor.telegramChatId}`,
+            config: { chatId: monitor.telegramChatId, botTokenCipher: monitor.telegramBotTokenCipher },
+          });
+          if (monitor.notifyTelegramEnabled && !nextChannelIds.includes(ch.id)) {
+            nextChannelIds.push(ch.id);
+          }
+        } catch {
+          // Ignore undecryptable inline token
+        }
+      }
+
+      if (monitor.barkKeyCipher) {
+        try {
+          const key = this.secretBox.decrypt(monitor.barkKeyCipher);
+          const fp = this.channelFingerprint("bark", { server: monitor.barkServer || "", group: "SubMonitor", key });
+          const serverHost = monitor.barkServer ? monitor.barkServer.replace(/^https?:\/\//, "") : "";
+          const ch = ensureChannel(fp, {
+            type: "bark",
+            name: serverHost ? `Bark · ${serverHost}` : `Bark · ${monitor.name}`,
+            config: { server: monitor.barkServer || "", group: "SubMonitor", keyCipher: monitor.barkKeyCipher },
+          });
+          if (monitor.notifyBarkEnabled && !nextChannelIds.includes(ch.id)) {
+            nextChannelIds.push(ch.id);
+          }
+        } catch {
+          // Ignore undecryptable inline key
+        }
+      }
+
+      if (monitor.emailSmtpHost && monitor.emailTo) {
+        try {
+          const smtpPass = monitor.emailSmtpPassCipher ? this.secretBox.decrypt(monitor.emailSmtpPassCipher) : "";
+          const fp = this.channelFingerprint("email", {
+            smtpHost: monitor.emailSmtpHost,
+            smtpPort: monitor.emailSmtpPort || 465,
+            smtpUser: monitor.emailSmtpUser || "",
+            smtpPass,
+            from: monitor.emailFrom || "",
+            to: monitor.emailTo,
+          });
+          const ch = ensureChannel(fp, {
+            type: "email",
+            name: `邮件 · ${monitor.emailTo}`,
+            config: {
+              smtpHost: monitor.emailSmtpHost,
+              smtpPort: monitor.emailSmtpPort || 465,
+              smtpUser: monitor.emailSmtpUser || "",
+              smtpPassCipher: monitor.emailSmtpPassCipher || "",
+              from: monitor.emailFrom || "",
+              to: monitor.emailTo,
+            },
+          });
+          if (monitor.notifyEmailEnabled && !nextChannelIds.includes(ch.id)) {
+            nextChannelIds.push(ch.id);
+          }
+        } catch {
+          // Ignore undecryptable inline smtp password
+        }
+      }
+
+      this.database.saveMonitor(monitor.id, {
+        ...monitor,
+        notificationChannelIds: [...new Set(nextChannelIds)],
+        notifyTelegramEnabled: false,
+        telegramBotTokenCipher: "",
+        telegramChatId: "",
+        notifyBarkEnabled: false,
+        barkServer: "",
+        barkKeyCipher: "",
+        notifyEmailEnabled: false,
+        emailSmtpHost: "",
+        emailSmtpPort: 465,
+        emailSmtpUser: "",
+        emailSmtpPassCipher: "",
+        emailFrom: "",
+        emailTo: "",
+      });
+      updatedMonitorCount += 1;
+    }
+
+    return {
+      createdCount,
+      reusedCount: reusedIds.size,
+      updatedMonitorCount,
+      channels: this.listNotificationChannelsPublic(),
+    };
+  }
+
+  mergeDuplicateNotificationChannels() {
+    const monitors = this.database.listMonitors();
+    const boundCounts = new Map();
+    for (const monitor of monitors) {
+      for (const chId of monitor.notificationChannelIds || []) {
+        boundCounts.set(chId, (boundCounts.get(chId) || 0) + 1);
+      }
+    }
+
+    const grouped = new Map();
+    for (const ch of this.database.listNotificationChannels()) {
+      const fp = this.safeChannelFingerprint(ch);
+      if (!fp) continue;
+      if (!grouped.has(fp)) grouped.set(fp, []);
+      grouped.get(fp).push(ch);
+    }
+
+    let mergedGroups = 0;
+    let removedCount = 0;
+    const redirectMap = new Map();
+
+    for (const list of grouped.values()) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => {
+        const countDiff = (boundCounts.get(b.id) || 0) - (boundCounts.get(a.id) || 0);
+        if (countDiff !== 0) return countDiff;
+        if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+        return String(a.createdAt).localeCompare(String(b.createdAt));
+      });
+      const primary = list[0];
+      for (const dup of list.slice(1)) {
+        redirectMap.set(dup.id, primary.id);
+      }
+      mergedGroups += 1;
+    }
+
+    if (redirectMap.size > 0) {
+      for (const monitor of monitors) {
+        const list = monitor.notificationChannelIds || [];
+        if (list.some((id) => redirectMap.has(id))) {
+          const next = [...new Set(list.map((id) => redirectMap.get(id) || id))];
+          this.database.saveMonitor(monitor.id, { ...monitor, notificationChannelIds: next });
+        }
+      }
+      for (const dupId of redirectMap.keys()) {
+        this.database.deleteNotificationChannel(dupId);
+        removedCount += 1;
+      }
+    }
+
+    return { mergedGroups, removedCount };
   }
 
   getNotificationChannelPrivate(id) {

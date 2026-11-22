@@ -47,12 +47,16 @@ export const api = {
   updateSite: (id, site) => request(`/api/sites/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(site) }),
   deleteSite: (id) => request(`/api/sites/${encodeURIComponent(id)}`, { method: "DELETE" }),
   testSite: (id, sourceAccountId = null) => request(`/api/sites/${encodeURIComponent(id)}/test`, { method: "POST", body: JSON.stringify(sourceAccountId ? { sourceAccountId } : {}) }),
+  extractLegacySites: () => request("/api/sites/extract-legacy", { method: "POST" }),
+  mergeDuplicateSites: () => request("/api/sites/merge-duplicates", { method: "POST" }),
 
   notificationChannels: () => request("/api/notification-channels"),
   createNotificationChannel: (channel) => request("/api/notification-channels", { method: "POST", body: JSON.stringify(channel) }),
   updateNotificationChannel: (id, channel) => request(`/api/notification-channels/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(channel) }),
   deleteNotificationChannel: (id) => request(`/api/notification-channels/${encodeURIComponent(id)}`, { method: "DELETE" }),
   testNotificationChannel: (id) => request(`/api/notification-channels/${encodeURIComponent(id)}/test`, { method: "POST" }),
+  extractLegacyNotificationChannels: () => request("/api/notification-channels/extract-legacy", { method: "POST" }),
+  mergeDuplicateNotificationChannels: () => request("/api/notification-channels/merge-duplicates", { method: "POST" }),
 
   events: () => request("/api/events?limit=200"),
   audit: () => request("/api/audit?limit=300"),

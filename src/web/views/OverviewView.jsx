@@ -132,7 +132,7 @@ function AccountCard({ monitor, state, events, now, onOpen, index }) {
       <div>
         <CardHeader className="pb-3">
           <div className="flex min-w-0 items-center gap-2.5">
-            <AccountAvatar id={monitor.id} name={monitor.name} size="md" />
+            <AccountAvatar icon={monitor.icon} name={monitor.name} size="md" />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <h3 className="truncate text-sm font-semibold text-[var(--ink)] group-hover:text-[var(--accent)] transition-colors">

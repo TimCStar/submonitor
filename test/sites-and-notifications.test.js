@@ -272,3 +272,148 @@ test("legacy connection_templates rows migrate automatically into sites table", 
   assert.equal(sites[0].name, "Legacy Tpl");
   assert.equal(migratedStore.getSitePrivate("tpl-1").authSecret, "migrated-secret");
 });
+
+test("monitor icon defaults to auto, accepts codex/claude/antigravity, and rejects unknown values", (t) => {
+  const { store } = setupContext(t);
+  const created = store.create({ name: "Claude Team" });
+  assert.equal(created.icon, "auto");
+
+  for (const icon of ["codex", "claude", "antigravity", "auto"]) {
+    const updated = store.update(created.id, { ...created, icon }).monitor;
+    assert.equal(updated.icon, icon);
+  }
+  assert.throws(() => store.update(created.id, { ...created, icon: "grok" }), /icon must be/);
+});
+
+test("duplicate site creation is blocked, legacy sites extract & deduplicate, and mergeDuplicateSites cleans up", (t) => {
+  const { database, secretBox, store } = setupContext(t);
+  const s1 = store.createSite({
+    name: "Node 1",
+    provider: "sub2api",
+    baseUrl: "https://dup.example.test",
+    authType: "apiKey",
+    authSecret: "same-secret",
+  });
+  assert.throws(() => store.createSite({
+    name: "Node 1 Clone",
+    provider: "sub2api",
+    baseUrl: "https://dup.example.test",
+    authType: "apiKey",
+    authSecret: "same-secret",
+  }), /已存在配置完全相同的站点/);
+
+  // Create two legacy inline monitors sharing identical connection
+  const m1 = store.create({
+    name: "Legacy A",
+    provider: "sub2api",
+    baseUrl: "https://legacy-shared.test",
+    authType: "apiKey",
+    authSecret: "shared-inline-secret",
+    sourceAccountId: 1,
+  });
+  const m2 = store.create({
+    name: "Legacy B",
+    provider: "sub2api",
+    baseUrl: "https://legacy-shared.test",
+    authType: "apiKey",
+    authSecret: "shared-inline-secret",
+    sourceAccountId: 2,
+  });
+
+  const extracted = store.extractAllLegacySites();
+  assert.equal(extracted.createdCount, 1);
+  assert.equal(extracted.boundMonitorCount, 2);
+  const pub1 = store.getPublic(m1.id);
+  const pub2 = store.getPublic(m2.id);
+  assert.ok(pub1.siteId);
+  assert.equal(pub1.siteId, pub2.siteId);
+  assert.equal(store.getPrivate(m1.id).authSecret, "shared-inline-secret");
+
+  // Simulate two duplicate site records in DB (e.g. from legacy templates) and merge them
+  const dupId = "dup-site-id";
+  database.saveSite({
+    id: dupId,
+    name: "Duplicate Node",
+    provider: "sub2api",
+    baseUrl: "https://dup.example.test",
+    authType: "apiKey",
+    authSecretCipher: secretBox.encrypt("same-secret"),
+    note: "kept note",
+  });
+  const m3 = store.create({ name: "Bound To Dup", siteId: dupId, sourceAccountId: 3 });
+  assert.equal(store.listSitesPublic().filter((s) => s.duplicateGroup !== null).length, 2);
+
+  const merged = store.mergeDuplicateSites();
+  assert.equal(merged.mergedGroups, 1);
+  assert.equal(merged.removedCount, 1);
+  assert.ok(store.getPublic(m3.id).siteId);
+  assert.equal(store.listSitesPublic().some((s) => s.duplicateGroup !== null), false);
+  assert.ok(s1.id);
+});
+
+test("extractLegacyNotificationChannels deduplicates inline configs, clears legacy flags, and mergeDuplicateNotificationChannels cleans duplicates", (t) => {
+  const { store } = setupContext(t);
+  const m1 = store.create({
+    name: "Mon 1",
+    notifyEnabled: true,
+    notifyTelegramEnabled: true,
+    telegramBotToken: "shared-tg-tok",
+    telegramChatId: "1001",
+    notifyBarkEnabled: true,
+    barkKey: "shared-bark-key",
+    barkServer: "https://bark.test",
+  });
+  const m2 = store.create({
+    name: "Mon 2",
+    notifyEnabled: true,
+    notifyTelegramEnabled: true,
+    telegramBotToken: "shared-tg-tok",
+    telegramChatId: "1001",
+    notifyEmailEnabled: false,
+    emailSmtpHost: "smtp.test",
+    emailSmtpPort: 465,
+    emailSmtpUser: "bot",
+    emailSmtpPass: "mail-pass",
+    emailFrom: "bot@test",
+    emailTo: "admin@test",
+  });
+
+  assert.equal(store.getPublic(m1.id).hasLegacyInlineNotify, true);
+  assert.equal(store.getPublic(m2.id).hasLegacyInlineNotify, true);
+
+  const res = store.extractLegacyNotificationChannels();
+  // 3 unique channels: shared TG, Bark, Email
+  assert.equal(res.createdCount, 3);
+  assert.equal(res.updatedMonitorCount, 2);
+
+  const pub1 = store.getPublic(m1.id);
+  const pub2 = store.getPublic(m2.id);
+  assert.equal(pub1.hasLegacyInlineNotify, false);
+  assert.equal(pub2.hasLegacyInlineNotify, false);
+  // m1 had TG + Bark enabled -> 2 bound channels
+  assert.equal(pub1.notificationChannelIds.length, 2);
+  // m2 only had TG enabled (Email had notifyEmailEnabled: false) -> 1 bound channel sharing same TG channel ID
+  assert.equal(pub2.notificationChannelIds.length, 1);
+  assert.equal(pub1.notificationChannelIds[0], pub2.notificationChannelIds[0]);
+
+  // Legacy fields cleared so notifier will never send twice
+  const priv1 = store.getPrivate(m1.id);
+  assert.equal(priv1.notifyTelegramEnabled, false);
+  assert.equal(priv1.telegramBotToken, "");
+  assert.equal(priv1.notificationChannels.length, 2);
+
+  // Create an explicit duplicate channel and merge
+  const dupCh = store.createNotificationChannel({
+    name: "Dup TG",
+    type: "telegram",
+    config: { botToken: "shared-tg-tok", chatId: "1001" },
+  });
+  store.update(m2.id, { ...pub2, notificationChannelIds: [dupCh.id] });
+  assert.equal(store.listNotificationChannelsPublic().filter((c) => c.duplicateGroup !== null).length, 2);
+
+  const merged = store.mergeDuplicateNotificationChannels();
+  assert.equal(merged.mergedGroups, 1);
+  assert.equal(merged.removedCount, 1);
+  assert.equal(store.listNotificationChannelsPublic().some((c) => c.duplicateGroup !== null), false);
+  assert.equal(store.getPublic(m2.id).notificationChannelIds.length, 1);
+});

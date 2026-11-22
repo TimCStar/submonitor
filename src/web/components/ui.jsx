@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AlertCircle, Check, Eye, EyeOff, LoaderCircle, Minus, Plus, X } from "lucide-react";
 import { cn } from "../lib/cn.js";
-import { accountInitial, accountSlot } from "../status.js";
+import { BrandIcon, resolveBrandIcon } from "./BrandIcons.jsx";
 
 export function Spinner({ size = 14, className }) {
   return <LoaderCircle className={cn("animate-spin shrink-0", className)} size={size} aria-hidden="true" />;
@@ -29,25 +30,39 @@ export function StatusDot({ tone = "muted", pulse = false, className }) {
   );
 }
 
-export function AccountAvatar({ id, name, size = "md", className }) {
-  const sizeClass = {
-    xs: "size-6 text-[11px] rounded-md",
-    sm: "size-8 text-xs rounded-lg",
-    md: "size-9 text-sm rounded-lg",
-    lg: "size-11 text-base rounded-xl",
-  }[size] || "size-9 text-sm rounded-lg";
+const BRAND_ICON_COLOR = {
+  codex: "text-[#18181b] dark:text-[#fafafa]",
+  claude: "text-[#d97757]",
+  antigravity: "text-[#2563eb] dark:text-[#60a5fa]",
+};
+
+const BRAND_ICON_SIZES = {
+  xs: 15,
+  sm: 18,
+  md: 22,
+  lg: 26,
+};
+
+export function AccountAvatar({ icon = "auto", name = "", size = "md", className }) {
+  const brand = resolveBrandIcon(icon, name);
+  const boxClass = {
+    xs: "size-5",
+    sm: "size-6",
+    md: "size-7",
+    lg: "size-9",
+  }[size] || "size-7";
 
   return (
     <span
       className={cn(
-        "account-mark inline-grid place-items-center font-semibold shrink-0 select-none",
-        `slot-${accountSlot(id ?? name)}`,
-        sizeClass,
+        "inline-flex items-center justify-center shrink-0 select-none",
+        BRAND_ICON_COLOR[brand] || BRAND_ICON_COLOR.codex,
+        boxClass,
         className,
       )}
       aria-hidden="true"
     >
-      {accountInitial(name)}
+      <BrandIcon brand={brand} size={BRAND_ICON_SIZES[size] || 22} />
     </span>
   );
 }
@@ -103,7 +118,7 @@ export function Card({ children, className, interactive = false, ...props }) {
   return (
     <div
       className={cn(
-        "rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]",
+        "min-w-0 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]",
         interactive && "transition-all duration-150 hover:border-[var(--border-strong)] hover:shadow-sm",
         className,
       )}
@@ -330,7 +345,7 @@ export function ToggleRow({ checked, onChange, label, hint, disabled = false, cl
 
 export function Field({ label, hint, error, htmlFor, children, className }) {
   return (
-    <div className={cn("space-y-1.5", className)}>
+    <div className={cn("min-w-0 space-y-1.5", className)}>
       {label && (
         <label htmlFor={htmlFor} className="block text-xs font-medium text-[var(--ink-2)]">
           {label}
@@ -473,9 +488,9 @@ export function Drawer({ open, onClose, title, subtitle, headerExtra, children, 
     lg: "max-w-2xl",
   }[width] || "max-w-xl";
 
-  return (
+  return createPortal(
     <div
-      className="anim-fade fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-[2px]"
+      className="anim-fade fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[2px]"
       onMouseDown={onClose}
     >
       <section
@@ -486,11 +501,11 @@ export function Drawer({ open, onClose, title, subtitle, headerExtra, children, 
         aria-label={title}
         onMouseDown={(event) => event.stopPropagation()}
         className={cn(
-          "anim-drawer relative flex h-full w-full flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-panel)] outline-none",
+          "anim-drawer relative flex h-dvh max-h-dvh w-full flex-col overflow-hidden border-l border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-panel)] outline-none",
           widthClass,
         )}
       >
-        <header className="flex items-start justify-between gap-4 border-b border-[var(--border)] px-5 py-4">
+        <header className="flex shrink-0 items-start justify-between gap-4 border-b border-[var(--border)] px-5 py-4">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-base font-semibold tracking-tight text-[var(--ink)] truncate">{title}</h2>
@@ -502,14 +517,15 @@ export function Drawer({ open, onClose, title, subtitle, headerExtra, children, 
             <X size={16} />
           </Button>
         </header>
-        <div className="flex-1 overflow-y-auto px-5 py-4 overscroll-contain">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-4 overscroll-contain">{children}</div>
         {footer && (
-          <footer className="flex items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--surface)] px-5 py-3">
+          <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--surface)] px-5 py-3">
             {footer}
           </footer>
         )}
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -536,7 +552,7 @@ export function Dialog({ open, onClose, title, subtitle, children, footer, maxWi
     lg: "max-w-2xl",
   }[maxWidth] || "max-w-lg";
 
-  return (
+  return createPortal(
     <div
       className="anim-fade fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
       onMouseDown={onClose}
@@ -549,11 +565,11 @@ export function Dialog({ open, onClose, title, subtitle, children, footer, maxWi
         aria-label={title}
         onMouseDown={(event) => event.stopPropagation()}
         className={cn(
-          "anim-dialog relative flex max-h-[90vh] w-full flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-panel)] outline-none",
+          "anim-dialog relative flex max-h-[calc(100dvh-2rem)] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-panel)] outline-none",
           maxWidthClass,
         )}
       >
-        <header className="flex items-start justify-between gap-4 border-b border-[var(--border)] px-5 py-4">
+        <header className="flex shrink-0 items-start justify-between gap-4 border-b border-[var(--border)] px-5 py-4">
           <div className="min-w-0">
             <h2 className="text-base font-semibold tracking-tight text-[var(--ink)]">{title}</h2>
             {subtitle && <p className="mt-0.5 text-xs text-[var(--ink-3)]">{subtitle}</p>}
@@ -562,14 +578,15 @@ export function Dialog({ open, onClose, title, subtitle, children, footer, maxWi
             <X size={16} />
           </Button>
         </header>
-        <div className="flex-1 overflow-y-auto px-5 py-4 overscroll-contain">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-4 overscroll-contain">{children}</div>
         {footer && (
-          <footer className="flex items-center justify-end gap-2 border-t border-[var(--border)] px-5 py-3">
+          <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border)] px-5 py-3">
             {footer}
           </footer>
         )}
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -610,7 +627,7 @@ export function EmptyState({ icon: Icon, title, hint, action, className }) {
 export function Toast({ toast, onClose }) {
   if (!toast) return null;
   const isError = toast.kind === "error";
-  return (
+  return createPortal(
     <div className="fixed bottom-5 right-5 z-[60] max-w-sm anim-rise">
       <button
         type="button"
@@ -626,6 +643,7 @@ export function Toast({ toast, onClose }) {
         {isError ? <AlertCircle size={15} className="shrink-0 text-[var(--bad)]" /> : <Check size={15} className="shrink-0 text-[var(--ok)]" />}
         <span>{toast.message}</span>
       </button>
-    </div>
+    </div>,
+    document.body,
   );
 }
