@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const DEFAULT_MONITOR_CONFIG = Object.freeze({
+  siteId: null,
   provider: "sub2api",
   baseUrl: "",
   authType: "apiKey",
@@ -31,6 +32,7 @@ const DEFAULT_MONITOR_CONFIG = Object.freeze({
   quotaSharingDisplayEnabled: false,
   quotaSharingMode: "equal",
   quotaSharingWeights: {},
+  notificationChannelIds: [],
   notifyEnabled: false,
   notifyTelegramEnabled: false,
   telegramBotTokenCipher: "",
@@ -142,6 +144,33 @@ export class AppDatabase {
         base_url TEXT NOT NULL,
         auth_type TEXT NOT NULL,
         auth_secret_cipher TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sites (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        auth_type TEXT NOT NULL,
+        auth_secret_cipher TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT OR IGNORE INTO sites(
+        id, name, provider, base_url, auth_type, auth_secret_cipher, note, created_at, updated_at
+      )
+      SELECT id, name, provider, base_url, auth_type, auth_secret_cipher, '', created_at, updated_at
+      FROM connection_templates;
+      CREATE TABLE IF NOT EXISTS notification_channels (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        events TEXT NOT NULL,
+        config TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -419,62 +448,155 @@ export class AppDatabase {
     `).all(limit).map((row) => ({ ...row, details: parseJson(row.details, {}) }));
   }
 
-  listConnectionTemplates() {
+  listSites() {
     return this.db.prepare(`
       SELECT id, name, provider, base_url AS baseUrl, auth_type AS authType,
-             auth_secret_cipher AS authSecretCipher,
+             auth_secret_cipher AS authSecretCipher, note,
              created_at AS createdAt, updated_at AS updatedAt
-      FROM connection_templates ORDER BY name COLLATE NOCASE ASC
+      FROM sites ORDER BY name COLLATE NOCASE ASC
     `).all();
   }
 
-  getConnectionTemplate(id) {
+  getSite(id) {
     return this.db.prepare(`
       SELECT id, name, provider, base_url AS baseUrl, auth_type AS authType,
-             auth_secret_cipher AS authSecretCipher,
+             auth_secret_cipher AS authSecretCipher, note,
              created_at AS createdAt, updated_at AS updatedAt
-      FROM connection_templates WHERE id = ?
+      FROM sites WHERE id = ?
     `).get(id) || null;
   }
 
-  saveConnectionTemplate(template) {
+  saveSite(site) {
     const now = new Date().toISOString();
-    const existing = this.getConnectionTemplate(template.id);
+    const existing = this.getSite(site.id);
     if (existing) {
       this.db.prepare(`
-        UPDATE connection_templates
-        SET name = ?, provider = ?, base_url = ?, auth_type = ?, auth_secret_cipher = ?, updated_at = ?
+        UPDATE sites
+        SET name = ?, provider = ?, base_url = ?, auth_type = ?, auth_secret_cipher = ?, note = ?, updated_at = ?
         WHERE id = ?
       `).run(
-        template.name,
-        template.provider,
-        template.baseUrl,
-        template.authType,
-        template.authSecretCipher,
+        site.name,
+        site.provider,
+        site.baseUrl,
+        site.authType,
+        site.authSecretCipher,
+        site.note || "",
         now,
-        template.id,
+        site.id,
       );
     } else {
       this.db.prepare(`
-        INSERT INTO connection_templates(
-          id, name, provider, base_url, auth_type, auth_secret_cipher, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO sites(
+          id, name, provider, base_url, auth_type, auth_secret_cipher, note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        template.id,
-        template.name,
-        template.provider,
-        template.baseUrl,
-        template.authType,
-        template.authSecretCipher,
+        site.id,
+        site.name,
+        site.provider,
+        site.baseUrl,
+        site.authType,
+        site.authSecretCipher,
+        site.note || "",
         now,
         now,
       );
     }
-    return this.getConnectionTemplate(template.id);
+    return this.getSite(site.id);
+  }
+
+  deleteSite(id) {
+    const result = this.db.prepare("DELETE FROM sites WHERE id = ?").run(id);
+    return result.changes > 0;
+  }
+
+  listConnectionTemplates() {
+    return this.listSites();
+  }
+
+  getConnectionTemplate(id) {
+    return this.getSite(id);
+  }
+
+  saveConnectionTemplate(template) {
+    return this.saveSite({ ...template, note: template.note || "" });
   }
 
   deleteConnectionTemplate(id) {
-    const result = this.db.prepare("DELETE FROM connection_templates WHERE id = ?").run(id);
+    return this.deleteSite(id);
+  }
+
+  parseNotificationChannelRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      type: row.type,
+      enabled: Boolean(row.enabled),
+      isDefault: Boolean(row.isDefault),
+      events: parseJson(row.events, ["reset", "usage_alert", "exhausted", "action_failure"]),
+      config: parseJson(row.config, {}),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  listNotificationChannels() {
+    return this.db.prepare(`
+      SELECT id, name, type, enabled, is_default AS isDefault, events, config,
+             created_at AS createdAt, updated_at AS updatedAt
+      FROM notification_channels ORDER BY created_at ASC
+    `).all().map((row) => this.parseNotificationChannelRow(row));
+  }
+
+  getNotificationChannel(id) {
+    const row = this.db.prepare(`
+      SELECT id, name, type, enabled, is_default AS isDefault, events, config,
+             created_at AS createdAt, updated_at AS updatedAt
+      FROM notification_channels WHERE id = ?
+    `).get(id);
+    return this.parseNotificationChannelRow(row);
+  }
+
+  saveNotificationChannel(channel) {
+    const now = new Date().toISOString();
+    const existing = this.getNotificationChannel(channel.id);
+    if (existing) {
+      this.db.prepare(`
+        UPDATE notification_channels
+        SET name = ?, type = ?, enabled = ?, is_default = ?, events = ?, config = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        channel.name,
+        channel.type,
+        channel.enabled ? 1 : 0,
+        channel.isDefault ? 1 : 0,
+        JSON.stringify(channel.events || []),
+        JSON.stringify(channel.config || {}),
+        now,
+        channel.id,
+      );
+    } else {
+      this.db.prepare(`
+        INSERT INTO notification_channels(
+          id, name, type, enabled, is_default, events, config, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        channel.id,
+        channel.name,
+        channel.type,
+        channel.enabled ? 1 : 0,
+        channel.isDefault ? 1 : 0,
+        JSON.stringify(channel.events || []),
+        JSON.stringify(channel.config || {}),
+        now,
+        now,
+      );
+    }
+    return this.getNotificationChannel(channel.id);
+  }
+
+  deleteNotificationChannel(id) {
+    const result = this.db.prepare("DELETE FROM notification_channels WHERE id = ?").run(id);
     return result.changes > 0;
   }
 

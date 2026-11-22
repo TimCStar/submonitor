@@ -132,7 +132,7 @@ test("public monitoring stays anonymous and sanitized while management requires 
   assert.equal(publicSubscribers.status, 200);
   assert.equal((await publicSubscribers.json()).data.enabled, false);
   const serialized = JSON.stringify(publicPayload);
-  for (const sensitiveField of ["baseUrl", "authSecret", "authSecretCipher", "telegramBotTokenCipher", "barkKeyCipher", "emailSmtpPassCipher", "targetAccountIds", "subscriptionGroupIds"]) {
+  for (const sensitiveField of ["baseUrl", "authSecret", "authSecretCipher", "telegramBotTokenCipher", "barkKeyCipher", "emailSmtpPassCipher", "targetAccountIds", "subscriptionGroupIds", "siteName", "siteId", "notificationChannelIds"]) {
     assert.equal(serialized.includes(sensitiveField), false, `${sensitiveField} leaked into public dashboard`);
   }
 
@@ -140,7 +140,53 @@ test("public monitoring stays anonymous and sanitized while management requires 
   assert.equal(admin.status, 200);
   const adminPayload = await admin.json();
   assert.equal(adminPayload.data.monitors.length, 2);
+  assert.ok(Array.isArray(adminPayload.data.sites));
+  assert.ok(Array.isArray(adminPayload.data.notificationChannels));
   const disabledMonitor = adminPayload.data.monitors.find((monitor) => monitor.enabled === false);
   assert.ok(disabledMonitor);
   assert.equal((await fetch(`${baseUrl}/api/public/monitors/${disabledMonitor.id}/subscribers`)).status, 404);
+
+  // Sites & notification channels require authentication
+  assert.equal((await fetch(`${baseUrl}/api/sites`)).status, 401);
+  assert.equal((await fetch(`${baseUrl}/api/notification-channels`)).status, 401);
+
+  // Extract site from Primary Codex
+  const extracted = await fetch(`${baseUrl}/api/monitors/${primaryMonitorId}/extract-site`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: secondFactorCookie, Origin: baseUrl },
+    body: JSON.stringify({ name: "Extracted Site" }),
+  });
+  assert.equal(extracted.status, 200);
+  const extractedJson = await extracted.json();
+  assert.equal(extractedJson.data.site.name, "Extracted Site");
+  assert.equal(extractedJson.data.monitor.siteId, extractedJson.data.site.id);
+
+  // Create notification channel and bind to monitor
+  const createdChannel = await fetch(`${baseUrl}/api/notification-channels`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: secondFactorCookie, Origin: baseUrl },
+    body: JSON.stringify({
+      name: "Webhook Alert",
+      type: "webhook",
+      events: ["reset"],
+      config: { url: "https://hook.example.test/submonitor", format: "json", secret: "wh-sec" },
+    }),
+  });
+  assert.equal(createdChannel.status, 201);
+  const channelId = (await createdChannel.json()).data.id;
+
+  // Toggle enabled via PATCH
+  const toggledOff = await fetch(`${baseUrl}/api/monitors/${primaryMonitorId}/enabled`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: secondFactorCookie, Origin: baseUrl },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(toggledOff.status, 200);
+  assert.equal((await toggledOff.json()).data.enabled, false);
+
+  const delChannel = await fetch(`${baseUrl}/api/notification-channels/${channelId}`, {
+    method: "DELETE",
+    headers: { Cookie: secondFactorCookie, Origin: baseUrl },
+  });
+  assert.equal(delChannel.status, 200);
 });

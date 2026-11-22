@@ -3,6 +3,10 @@ import { DEFAULT_MONITOR_CONFIG } from "./database.js";
 
 const MONITOR_WINDOWS = new Set(["5h", "7d", "primary", "secondary"]);
 const RESET_WINDOWS = new Set(["daily", "weekly", "monthly"]);
+const CHANNEL_TYPES = new Set(["telegram", "bark", "email", "webhook"]);
+const NOTIFY_EVENTS = new Set(["reset", "usage_alert", "exhausted", "action_failure"]);
+const DEFAULT_NOTIFY_EVENTS = ["reset", "usage_alert", "exhausted", "action_failure"];
+const WEBHOOK_FORMATS = new Set(["json", "feishu", "dingtalk", "wecom", "discord"]);
 
 function positiveInteger(value, name, minimum = 1, maximum = Number.MAX_SAFE_INTEGER) {
   const number = Number(value);
@@ -46,12 +50,11 @@ function accountId(value, name, provider) {
 function accountIds(value, name, provider) {
   if (!Array.isArray(value)) throw new Error(`${name} must be an array`);
   if (provider === "cpr") {
-    const result = [...new Set(value.map((item) => {
+    return [...new Set(value.map((item) => {
       const id = String(item ?? "").trim();
       if (!id || id.length > 128) throw new Error(`${name} entries must be non-empty strings`);
       return id;
     }))];
-    return result;
   }
   return ids(value, name);
 }
@@ -93,13 +96,18 @@ function quotaSharingWeights(value) {
   return result;
 }
 
+function normalizeHttpUrl(value, { stripTrailingSlash = true, field = "baseUrl" } = {}) {
+  const raw = String(value || "").trim();
+  const normalized = stripTrailingSlash ? raw.replace(/\/+$/, "") : raw;
+  if (!normalized) return "";
+  const parsed = new URL(normalized);
+  if (!["http:", "https:"].includes(parsed.protocol)) throw new Error(`${field} must use HTTP or HTTPS`);
+  if (parsed.username || parsed.password) throw new Error(`${field} must not contain embedded credentials`);
+  return normalized;
+}
+
 function normalizeBaseUrl(value) {
-  const baseUrl = String(value || "").trim().replace(/\/+$/, "");
-  if (!baseUrl) return "";
-  const parsed = new URL(baseUrl);
-  if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("baseUrl must use HTTP or HTTPS");
-  if (parsed.username || parsed.password) throw new Error("baseUrl must not contain embedded credentials");
-  return baseUrl;
+  return normalizeHttpUrl(value, { stripTrailingSlash: true, field: "baseUrl" });
 }
 
 function normalizeName(value) {
@@ -108,48 +116,229 @@ function normalizeName(value) {
   return name;
 }
 
+function normalizeNote(value) {
+  const note = String(value || "").trim();
+  if (note.length > 200) throw new Error("note must be at most 200 characters");
+  return note;
+}
+
+function normalizeChannelType(value) {
+  const type = String(value || "").trim().toLowerCase();
+  if (!CHANNEL_TYPES.has(type)) throw new Error("不支持的通知渠道类型");
+  return type;
+}
+
+function normalizeChannelEvents(value) {
+  if (value === undefined || value === null) return [...DEFAULT_NOTIFY_EVENTS];
+  if (!Array.isArray(value)) throw new Error("events must be an array");
+  const result = [...new Set(value.map(String))];
+  const invalid = result.filter((item) => !NOTIFY_EVENTS.has(item));
+  if (invalid.length) throw new Error(`不支持的通知事件: ${invalid.join(", ")}`);
+  if (!result.length) throw new Error("请至少选择一个通知事件");
+  return result;
+}
+
 export class ConfigStore {
   constructor(database, secretBox) {
     this.database = database;
     this.secretBox = secretBox;
   }
 
-  toPublic(config) {
+  canDecrypt(cipher) {
+    if (!cipher) return false;
+    try {
+      this.secretBox.decrypt(cipher);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  isInvalidCipher(cipher) {
+    return Boolean(cipher) && !this.canDecrypt(cipher);
+  }
+
+  resolveSiteOverlay(config) {
+    if (!config) return config;
+    const siteId = config.siteId ? String(config.siteId) : null;
+    if (!siteId) {
+      return {
+        ...config,
+        siteId: null,
+        siteName: null,
+        siteMissing: false,
+      };
+    }
+    const site = this.database.getSite(siteId);
+    if (!site) {
+      return {
+        ...config,
+        siteId,
+        siteName: null,
+        siteMissing: true,
+      };
+    }
+    return {
+      ...config,
+      siteId,
+      provider: site.provider,
+      baseUrl: site.baseUrl,
+      authType: site.authType,
+      authSecretCipher: site.authSecretCipher,
+      siteName: site.name,
+      siteMissing: false,
+    };
+  }
+
+  decryptChannel(channel) {
+    const cfg = channel.config || {};
+    if (channel.type === "telegram") {
+      return {
+        ...channel,
+        config: {
+          chatId: cfg.chatId || "",
+          botToken: cfg.botTokenCipher ? this.secretBox.decrypt(cfg.botTokenCipher) : "",
+        },
+      };
+    }
+    if (channel.type === "bark") {
+      return {
+        ...channel,
+        config: {
+          server: cfg.server || "",
+          group: cfg.group || "SubMonitor",
+          key: cfg.keyCipher ? this.secretBox.decrypt(cfg.keyCipher) : "",
+        },
+      };
+    }
+    if (channel.type === "email") {
+      return {
+        ...channel,
+        config: {
+          smtpHost: cfg.smtpHost || "",
+          smtpPort: cfg.smtpPort || 465,
+          smtpUser: cfg.smtpUser || "",
+          smtpPass: cfg.smtpPassCipher ? this.secretBox.decrypt(cfg.smtpPassCipher) : "",
+          from: cfg.from || "",
+          to: cfg.to || "",
+        },
+      };
+    }
+    if (channel.type === "webhook") {
+      return {
+        ...channel,
+        config: {
+          url: cfg.url || "",
+          format: cfg.format || "json",
+          secret: cfg.secretCipher ? this.secretBox.decrypt(cfg.secretCipher) : "",
+        },
+      };
+    }
+    throw new Error(`未知通知渠道类型: ${channel.type}`);
+  }
+
+  normalizeChannelConfig(type, inputConfig = {}, currentConfig = {}) {
+    const src = inputConfig && typeof inputConfig === "object" ? inputConfig : {};
+    if (type === "telegram") {
+      const chatId = String(Object.hasOwn(src, "chatId") ? (src.chatId ?? "") : (currentConfig.chatId ?? "")).trim();
+      if (!chatId) throw new Error("Telegram Chat ID 不能为空");
+      let botTokenCipher = currentConfig.botTokenCipher || "";
+      if (Object.hasOwn(src, "botToken") && src.botToken) {
+        botTokenCipher = this.secretBox.encrypt(String(src.botToken).trim());
+      }
+      if (!botTokenCipher) throw new Error("Telegram Bot Token 不能为空");
+      this.secretBox.decrypt(botTokenCipher);
+      return { chatId, botTokenCipher };
+    }
+    if (type === "bark") {
+      const rawServer = Object.hasOwn(src, "server") ? src.server : currentConfig.server;
+      const server = rawServer ? normalizeHttpUrl(rawServer, { stripTrailingSlash: true, field: "Bark server" }) : "";
+      const group = String(Object.hasOwn(src, "group") ? (src.group ?? "") : (currentConfig.group ?? "SubMonitor")).trim() || "SubMonitor";
+      if (group.length > 64) throw new Error("Bark 分组名称不能超过 64 个字符");
+      let keyCipher = currentConfig.keyCipher || "";
+      if (Object.hasOwn(src, "key") && src.key) {
+        keyCipher = this.secretBox.encrypt(String(src.key).trim());
+      }
+      if (!keyCipher) throw new Error("Bark 设备 Key 不能为空");
+      this.secretBox.decrypt(keyCipher);
+      return { server, group, keyCipher };
+    }
+    if (type === "email") {
+      const smtpHost = String(Object.hasOwn(src, "smtpHost") ? (src.smtpHost ?? "") : (currentConfig.smtpHost ?? "")).trim();
+      if (!smtpHost) throw new Error("SMTP 服务器不能为空");
+      const smtpPort = positiveInteger(
+        Object.hasOwn(src, "smtpPort") ? (src.smtpPort ?? 465) : (currentConfig.smtpPort ?? 465),
+        "smtpPort",
+        1,
+        65535,
+      );
+      const smtpUser = String(Object.hasOwn(src, "smtpUser") ? (src.smtpUser ?? "") : (currentConfig.smtpUser ?? "")).trim();
+      const from = String(Object.hasOwn(src, "from") ? (src.from ?? "") : (currentConfig.from ?? "")).trim();
+      const to = String(Object.hasOwn(src, "to") ? (src.to ?? "") : (currentConfig.to ?? "")).trim();
+      if (!to) throw new Error("收件人地址不能为空");
+      let smtpPassCipher = currentConfig.smtpPassCipher || "";
+      if (Object.hasOwn(src, "smtpPass") && src.smtpPass) {
+        smtpPassCipher = this.secretBox.encrypt(String(src.smtpPass));
+      }
+      if (src.clearSmtpPass === true) smtpPassCipher = "";
+      if (smtpPassCipher) this.secretBox.decrypt(smtpPassCipher);
+      return { smtpHost, smtpPort, smtpUser, smtpPassCipher, from, to };
+    }
+    if (type === "webhook") {
+      const rawUrl = Object.hasOwn(src, "url") ? src.url : currentConfig.url;
+      const url = normalizeHttpUrl(rawUrl, { stripTrailingSlash: false, field: "Webhook URL" });
+      if (!url) throw new Error("Webhook 地址不能为空");
+      const format = String(Object.hasOwn(src, "format") ? (src.format || "json") : (currentConfig.format || "json")).trim().toLowerCase();
+      if (!WEBHOOK_FORMATS.has(format)) throw new Error("不支持的 Webhook 格式");
+      let secretCipher = currentConfig.secretCipher || "";
+      if (Object.hasOwn(src, "secret") && src.secret) {
+        secretCipher = this.secretBox.encrypt(String(src.secret).trim());
+      }
+      if (src.clearSecret === true) secretCipher = "";
+      if (secretCipher) this.secretBox.decrypt(secretCipher);
+      return { url, format, secretCipher };
+    }
+    throw new Error(`未知通知渠道类型: ${type}`);
+  }
+
+  toPublic(config, existingChannelIds = null) {
     if (!config) return null;
+    const resolved = this.resolveSiteOverlay(config);
     const {
       authSecretCipher,
       telegramBotTokenCipher,
       barkKeyCipher,
       emailSmtpPassCipher,
       ...safe
-    } = config;
-    const invalid = (cipher) => {
-      if (!cipher) return false;
-      try {
-        this.secretBox.decrypt(cipher);
-        return false;
-      } catch {
-        return true;
-      }
-    };
+    } = resolved;
+    const channelIdsSet = existingChannelIds
+      || new Set(this.database.listNotificationChannels().map((channel) => channel.id));
+    const notificationChannelIds = (Array.isArray(safe.notificationChannelIds) ? safe.notificationChannelIds : [])
+      .filter((id) => channelIdsSet.has(id));
+    const hasLegacyInlineNotify = Boolean(
+      safe.notifyTelegramEnabled || safe.notifyBarkEnabled || safe.notifyEmailEnabled,
+    );
     return {
       ...safe,
+      notificationChannelIds,
+      hasLegacyInlineNotify,
       authSecretConfigured: Boolean(authSecretCipher),
-      authSecretInvalid: invalid(authSecretCipher),
+      authSecretInvalid: this.isInvalidCipher(authSecretCipher),
       telegramBotTokenConfigured: Boolean(telegramBotTokenCipher),
-      telegramBotTokenInvalid: invalid(telegramBotTokenCipher),
+      telegramBotTokenInvalid: this.isInvalidCipher(telegramBotTokenCipher),
       barkKeyConfigured: Boolean(barkKeyCipher),
-      barkKeyInvalid: invalid(barkKeyCipher),
+      barkKeyInvalid: this.isInvalidCipher(barkKeyCipher),
       emailSmtpPassConfigured: Boolean(emailSmtpPassCipher),
-      emailSmtpPassInvalid: invalid(emailSmtpPassCipher),
+      emailSmtpPassInvalid: this.isInvalidCipher(emailSmtpPassCipher),
     };
   }
 
   listPublic({ enabledOnly = false } = {}) {
+    const channelIdsSet = new Set(this.database.listNotificationChannels().map((channel) => channel.id));
     return this.database
       .listMonitors()
       .filter((config) => !enabledOnly || config.enabled === true)
-      .map((config) => this.toPublic(config));
+      .map((config) => this.toPublic(config, channelIdsSet));
   }
 
   getPublic(id) {
@@ -159,11 +348,26 @@ export class ConfigStore {
   }
 
   getPrivate(id) {
-    const config = this.database.getMonitor(id);
-    if (!config) throw new Error("Monitor not found");
+    const raw = this.database.getMonitor(id);
+    if (!raw) throw new Error("Monitor not found");
+    const config = this.resolveSiteOverlay(raw);
+    if (config.siteMissing) {
+      throw new Error("绑定的站点不存在，请重新选择站点");
+    }
+    const notificationChannels = [];
+    for (const channelId of config.notificationChannelIds || []) {
+      const channel = this.database.getNotificationChannel(channelId);
+      if (!channel || !channel.enabled) continue;
+      try {
+        notificationChannels.push(this.decryptChannel(channel));
+      } catch {
+        // Ignore undecryptable channel here; channel list flags it as invalid in admin UI.
+      }
+    }
     return {
       ...config,
       authSecret: config.authSecretCipher ? this.secretBox.decrypt(config.authSecretCipher) : "",
+      notificationChannels,
       telegramBotToken: config.telegramBotTokenCipher ? this.secretBox.decrypt(config.telegramBotTokenCipher) : "",
       barkKey: config.barkKeyCipher ? this.secretBox.decrypt(config.barkKeyCipher) : "",
       emailSmtpPass: config.emailSmtpPassCipher ? this.secretBox.decrypt(config.emailSmtpPassCipher) : "",
@@ -171,7 +375,17 @@ export class ConfigStore {
   }
 
   normalize(input, current) {
-    const provider = providerName(input.provider ?? current.provider ?? "sub2api");
+    const rawSiteId = Object.hasOwn(input, "siteId") ? input.siteId : current.siteId;
+    const siteId = rawSiteId ? String(rawSiteId).trim() : null;
+    let boundSite = null;
+    if (siteId) {
+      boundSite = this.database.getSite(siteId);
+      if (!boundSite) throw new Error("所选站点不存在");
+    }
+
+    const provider = boundSite
+      ? boundSite.provider
+      : providerName(input.provider ?? current.provider ?? "sub2api");
     const sourceAccountId = accountId(input.sourceAccountId, "sourceAccountId", provider);
     const targetAccountIds = accountIds(input.targetAccountIds || [], "targetAccountIds", provider);
     if (sourceAccountId && targetAccountIds.includes(sourceAccountId)) {
@@ -193,12 +407,25 @@ export class ConfigStore {
       }
       groupMode = "none";
     }
+
+    const rawChannelIds = Object.hasOwn(input, "notificationChannelIds")
+      ? input.notificationChannelIds
+      : (current.notificationChannelIds || []);
+    if (!Array.isArray(rawChannelIds)) throw new Error("notificationChannelIds must be an array");
+    const notificationChannelIds = [...new Set(rawChannelIds.map((item) => String(item || "").trim()).filter(Boolean))];
+    for (const channelId of notificationChannelIds) {
+      if (!this.database.getNotificationChannel(channelId)) {
+        throw new Error(`通知渠道不存在: ${channelId}`);
+      }
+    }
+
     const next = {
       ...current,
+      siteId,
       provider,
       name: normalizeName(input.name ?? current.name),
-      baseUrl: normalizeBaseUrl(input.baseUrl),
-      authType: input.authType === "jwt" ? "jwt" : "apiKey",
+      baseUrl: boundSite ? boundSite.baseUrl : normalizeBaseUrl(input.baseUrl),
+      authType: boundSite ? boundSite.authType : (input.authType === "jwt" ? "jwt" : "apiKey"),
       sourceAccountId,
       targetAccountIds,
       clientKeyIds,
@@ -232,6 +459,7 @@ export class ConfigStore {
       quotaSharingDisplayEnabled: Boolean(input.quotaSharingDisplayEnabled ?? current.quotaSharingDisplayEnabled ?? false),
       quotaSharingMode: quotaSharingMode(input.quotaSharingMode ?? current.quotaSharingMode ?? "equal"),
       quotaSharingWeights: quotaSharingWeights(input.quotaSharingWeights ?? current.quotaSharingWeights ?? {}),
+      notificationChannelIds,
       notifyEnabled: Boolean(input.notifyEnabled),
       notifyTelegramEnabled: Boolean(input.notifyTelegramEnabled),
       telegramChatId: String(input.telegramChatId ?? "").trim(),
@@ -258,17 +486,25 @@ export class ConfigStore {
     } else {
       next.clientKeyIds = [];
     }
-    if (Object.hasOwn(input, "authSecret") && input.authSecret) {
-      next.authSecretCipher = this.secretBox.encrypt(String(input.authSecret));
+
+    if (boundSite) {
+      next.authSecretCipher = "";
+      if (boundSite.authSecretCipher) this.secretBox.decrypt(boundSite.authSecretCipher);
+    } else {
+      if (Object.hasOwn(input, "authSecret") && input.authSecret) {
+        next.authSecretCipher = this.secretBox.encrypt(String(input.authSecret));
+      }
+      if (input.clearAuthSecret === true) next.authSecretCipher = "";
+      if (input.useSavedSecret === true && input.templateId) {
+        const template = this.database.getSite(input.templateId);
+        if (!template?.authSecretCipher) throw new Error("Connection template credential is missing");
+        next.authSecretCipher = template.authSecretCipher;
+      } else if (input.useSavedSecret === true && current.authSecretCipher) {
+        // keep current cipher
+      }
+      if (next.authSecretCipher) this.secretBox.decrypt(next.authSecretCipher);
     }
-    if (input.clearAuthSecret === true) next.authSecretCipher = "";
-    if (input.useSavedSecret === true && input.templateId) {
-      const template = this.database.getConnectionTemplate(input.templateId);
-      if (!template?.authSecretCipher) throw new Error("Connection template credential is missing");
-      next.authSecretCipher = template.authSecretCipher;
-    } else if (input.useSavedSecret === true && current.authSecretCipher) {
-      // keep current cipher
-    }
+
     if (Object.hasOwn(input, "telegramBotToken") && input.telegramBotToken) {
       next.telegramBotTokenCipher = this.secretBox.encrypt(String(input.telegramBotToken));
     }
@@ -281,7 +517,6 @@ export class ConfigStore {
       next.emailSmtpPassCipher = this.secretBox.encrypt(String(input.emailSmtpPass));
     }
     if (input.clearEmailSmtpPass === true) next.emailSmtpPassCipher = "";
-    if (next.authSecretCipher) this.secretBox.decrypt(next.authSecretCipher);
     if (next.telegramBotTokenCipher) this.secretBox.decrypt(next.telegramBotTokenCipher);
     if (next.barkKeyCipher) this.secretBox.decrypt(next.barkKeyCipher);
     if (next.emailSmtpPassCipher) this.secretBox.decrypt(next.emailSmtpPassCipher);
@@ -294,15 +529,20 @@ export class ConfigStore {
     if (next.notifyEmailEnabled && (!next.emailSmtpHost || !next.emailTo)) {
       throw new Error("An SMTP host and recipient address are required when email notifications are enabled");
     }
-    if (next.enabled && (!next.baseUrl || !next.sourceAccountId || !next.authSecretCipher)) {
+
+    const resolvedBaseUrl = boundSite ? boundSite.baseUrl : next.baseUrl;
+    const resolvedSecretCipher = boundSite ? boundSite.authSecretCipher : next.authSecretCipher;
+    if (next.enabled && (!resolvedBaseUrl || !next.sourceAccountId || !resolvedSecretCipher)) {
       throw new Error("baseUrl, sourceAccountId and an administrator credential are required before enabling monitoring");
     }
     if (next.quotaSharingEnabled && !next.quotaSharingGroupId) {
       throw new Error("启用额度均分前，请指定专用订阅分组 ID");
     }
-    if (next.quotaSharingEnabled && this.database.listMonitors().some((monitor) =>
-      monitor.id !== next.id && monitor.quotaSharingEnabled &&
-      monitor.baseUrl === next.baseUrl && monitor.quotaSharingGroupId === next.quotaSharingGroupId)) {
+    if (next.quotaSharingEnabled && this.database.listMonitors().some((monitor) => {
+      const other = this.resolveSiteOverlay(monitor);
+      return other.id !== next.id && other.quotaSharingEnabled
+        && other.baseUrl === resolvedBaseUrl && other.quotaSharingGroupId === next.quotaSharingGroupId;
+    })) {
       throw new Error("该分组已有额度均分任务，请勿重复分配同一额度池");
     }
     return next;
@@ -325,15 +565,18 @@ export class ConfigStore {
     const current = this.database.getMonitor(id);
     if (!current) throw new Error("Monitor not found");
     const next = this.normalize(input, current);
+    const currentResolved = this.resolveSiteOverlay(current);
+    const nextResolved = this.resolveSiteOverlay(next);
     const baselineChanged =
-      current.baseUrl !== next.baseUrl ||
+      currentResolved.baseUrl !== nextResolved.baseUrl ||
+      currentResolved.provider !== nextResolved.provider ||
       current.sourceAccountId !== next.sourceAccountId ||
       JSON.stringify(current.monitorWindows) !== JSON.stringify(next.monitorWindows);
     this.database.saveMonitor(id, next);
     const sharingFields = ["baseUrl", "sourceAccountId", "authSecretCipher", "quotaSharingEnabled", "quotaSharingGroupId",
       "quotaSharingReserveEnabled", "quotaSharingReservePercent", "quotaSharingAutoRecalculateEnabled",
       "quotaSharingIntervalSeconds", "quotaSharingDisplayEnabled", "quotaSharingMode", "quotaSharingWeights", "dryRun"];
-    if (sharingFields.some((key) => JSON.stringify(current[key]) !== JSON.stringify(next[key]))) {
+    if (sharingFields.some((key) => JSON.stringify(currentResolved[key]) !== JSON.stringify(nextResolved[key]))) {
       this.database.setSetting(`quota_sharing:${id}`, null);
     }
     let cancelledEvents = 0;
@@ -344,25 +587,70 @@ export class ConfigStore {
     return { monitor: this.getPublic(id), baselineChanged, cancelledEvents };
   }
 
+  setEnabled(id, enabled) {
+    const current = this.database.getMonitor(id);
+    if (!current) throw new Error("Monitor not found");
+    const nextEnabled = Boolean(enabled);
+    const resolved = this.resolveSiteOverlay(current);
+    if (nextEnabled) {
+      if (resolved.siteMissing) throw new Error("绑定的站点不存在，无法启用监控");
+      if (!resolved.baseUrl || !current.sourceAccountId || !resolved.authSecretCipher) {
+        throw new Error("请先完善站点连接与源账号 ID 后再启用监控");
+      }
+      this.secretBox.decrypt(resolved.authSecretCipher);
+    }
+    this.database.saveMonitor(id, { ...current, enabled: nextEnabled });
+    return this.getPublic(id);
+  }
+
   delete(id) {
     if (!this.database.getMonitor(id)) throw new Error("Monitor not found");
     return this.database.deleteMonitor(id);
   }
 
-  listTemplatesPublic() {
-    return this.database.listConnectionTemplates().map((template) => ({
-      id: template.id,
-      name: template.name,
-      provider: template.provider,
-      baseUrl: template.baseUrl,
-      authType: template.authType,
-      authSecretConfigured: Boolean(template.authSecretCipher),
-      createdAt: template.createdAt,
-      updatedAt: template.updatedAt,
-    }));
+  /* ---------- Sites ---------- */
+
+  toSitePublic(site, boundMonitorIds = null) {
+    if (!site) return null;
+    const idsList = boundMonitorIds ?? this.database.listMonitors()
+      .filter((monitor) => monitor.siteId === site.id)
+      .map((monitor) => monitor.id);
+    return {
+      id: site.id,
+      name: site.name,
+      provider: site.provider,
+      baseUrl: site.baseUrl,
+      authType: site.authType,
+      note: site.note || "",
+      authSecretConfigured: Boolean(site.authSecretCipher),
+      authSecretInvalid: this.isInvalidCipher(site.authSecretCipher),
+      boundMonitorIds: idsList,
+      boundMonitorCount: idsList.length,
+      createdAt: site.createdAt,
+      updatedAt: site.updatedAt,
+    };
   }
 
-  createTemplate(input = {}) {
+  listSitesPublic() {
+    const boundMap = new Map();
+    for (const monitor of this.database.listMonitors()) {
+      if (!monitor.siteId) continue;
+      if (!boundMap.has(monitor.siteId)) boundMap.set(monitor.siteId, []);
+      boundMap.get(monitor.siteId).push(monitor.id);
+    }
+    return this.database.listSites().map((site) => this.toSitePublic(site, boundMap.get(site.id) || []));
+  }
+
+  getSitePrivate(id) {
+    const site = this.database.getSite(id);
+    if (!site) throw new Error("站点不存在");
+    return {
+      ...site,
+      authSecret: site.authSecretCipher ? this.secretBox.decrypt(site.authSecretCipher) : "",
+    };
+  }
+
+  createSite(input = {}) {
     const id = crypto.randomUUID();
     const provider = providerName(input.provider);
     const name = normalizeName(input.name);
@@ -370,40 +658,116 @@ export class ConfigStore {
     if (!baseUrl) throw new Error("baseUrl is required");
     const authType = input.authType === "jwt" ? "jwt" : "apiKey";
     const secret = String(input.authSecret || "").trim();
-    if (!secret) throw new Error("authSecret is required when creating a connection template");
+    if (!secret) throw new Error("authSecret is required when creating a site");
+    const note = normalizeNote(input.note);
     const authSecretCipher = this.secretBox.encrypt(secret);
     this.secretBox.decrypt(authSecretCipher);
-    return this.toTemplatePublic(this.database.saveConnectionTemplate({
-      id, name, provider, baseUrl, authType, authSecretCipher,
-    }));
+    return this.toSitePublic(this.database.saveSite({
+      id, name, provider, baseUrl, authType, authSecretCipher, note,
+    }), []);
   }
 
-  updateTemplate(id, input = {}) {
-    const current = this.database.getConnectionTemplate(id);
-    if (!current) throw new Error("Connection template not found");
+  updateSite(id, input = {}) {
+    const current = this.database.getSite(id);
+    if (!current) throw new Error("Site not found");
     const provider = providerName(input.provider ?? current.provider);
     const name = normalizeName(input.name ?? current.name);
     const baseUrl = normalizeBaseUrl(Object.hasOwn(input, "baseUrl") ? input.baseUrl : current.baseUrl);
     if (!baseUrl) throw new Error("baseUrl is required");
     const authType = (input.authType ?? current.authType) === "jwt" ? "jwt" : "apiKey";
+    const note = Object.hasOwn(input, "note") ? normalizeNote(input.note) : (current.note || "");
+    const boundMonitors = this.database.listMonitors().filter((monitor) => monitor.siteId === id);
+    if (provider !== current.provider && boundMonitors.length > 0) {
+      throw new Error(`已有 ${boundMonitors.length} 个监控绑定此站点，无法切换后端类型`);
+    }
     let authSecretCipher = current.authSecretCipher;
     if (Object.hasOwn(input, "authSecret") && input.authSecret) {
       authSecretCipher = this.secretBox.encrypt(String(input.authSecret));
     }
-    if (input.clearAuthSecret === true) throw new Error("Connection templates require a saved credential");
+    if (input.clearAuthSecret === true) throw new Error("Site credentials cannot be cleared");
     this.secretBox.decrypt(authSecretCipher);
-    return this.toTemplatePublic(this.database.saveConnectionTemplate({
-      id, name, provider, baseUrl, authType, authSecretCipher,
-    }));
+    const saved = this.database.saveSite({
+      id, name, provider, baseUrl, authType, authSecretCipher, note,
+    });
+    const baselineChanged = current.baseUrl !== saved.baseUrl || current.provider !== saved.provider;
+    const secretChanged = current.authSecretCipher !== saved.authSecretCipher;
+    if (baselineChanged || secretChanged) {
+      for (const monitor of boundMonitors) {
+        this.database.setSetting(`quota_sharing:${monitor.id}`, null);
+      }
+    }
+    if (baselineChanged) {
+      for (const monitor of boundMonitors) {
+        this.database.clearMonitorState(monitor.id, monitor.sourceAccountId);
+        this.database.cancelPendingEvents(monitor.id, "Site connection changed");
+      }
+    }
+    return {
+      site: this.toSitePublic(saved, boundMonitors.map((monitor) => monitor.id)),
+      affectedMonitorIds: boundMonitors.map((monitor) => monitor.id),
+      baselineChanged,
+    };
+  }
+
+  deleteSite(id) {
+    if (!this.database.getSite(id)) throw new Error("Site not found");
+    const bound = this.database.listMonitors().filter((monitor) => monitor.siteId === id);
+    if (bound.length > 0) {
+      throw new Error(`仍有 ${bound.length} 个监控任务绑定此站点，请先解除绑定后再删除`);
+    }
+    return this.database.deleteSite(id);
+  }
+
+  extractSiteFromMonitor(monitorId, { name } = {}) {
+    const current = this.database.getMonitor(monitorId);
+    if (!current) throw new Error("Monitor not found");
+    if (current.siteId) throw new Error("该监控任务已绑定站点");
+    if (!current.baseUrl || !current.authSecretCipher) {
+      throw new Error("该监控任务尚未配置完整的连接信息，无法提取为站点");
+    }
+    this.secretBox.decrypt(current.authSecretCipher);
+    const fallbackName = current.name || current.baseUrl.replace(/^https?:\/\//, "");
+    const siteName = normalizeName(name || fallbackName);
+    const site = this.database.saveSite({
+      id: crypto.randomUUID(),
+      name: siteName,
+      provider: current.provider || "sub2api",
+      baseUrl: current.baseUrl,
+      authType: current.authType === "jwt" ? "jwt" : "apiKey",
+      authSecretCipher: current.authSecretCipher,
+      note: "",
+    });
+    this.database.saveMonitor(monitorId, {
+      ...current,
+      siteId: site.id,
+      authSecretCipher: "",
+    });
+    return {
+      site: this.toSitePublic(site, [monitorId]),
+      monitor: this.getPublic(monitorId),
+    };
+  }
+
+  /* ---------- Connection Templates (Legacy Alias over Sites) ---------- */
+
+  listTemplatesPublic() {
+    return this.listSitesPublic().map((site) => this.toTemplatePublic(site));
+  }
+
+  createTemplate(input = {}) {
+    return this.toTemplatePublic(this.createSite(input));
+  }
+
+  updateTemplate(id, input = {}) {
+    return this.toTemplatePublic(this.updateSite(id, input).site);
   }
 
   deleteTemplate(id) {
-    if (!this.database.getConnectionTemplate(id)) throw new Error("Connection template not found");
-    return this.database.deleteConnectionTemplate(id);
+    return this.deleteSite(id);
   }
 
   applyTemplate(id) {
-    const template = this.database.getConnectionTemplate(id);
+    const template = this.database.getSite(id);
     if (!template) throw new Error("Connection template not found");
     return {
       provider: template.provider,
@@ -422,14 +786,134 @@ export class ConfigStore {
       provider: template.provider,
       baseUrl: template.baseUrl,
       authType: template.authType,
-      authSecretConfigured: Boolean(template.authSecretCipher),
+      authSecretConfigured: Object.hasOwn(template, "authSecretConfigured")
+        ? Boolean(template.authSecretConfigured)
+        : Boolean(template.authSecretCipher),
       createdAt: template.createdAt,
       updatedAt: template.updatedAt,
     };
   }
 
+  /* ---------- Notification Channels ---------- */
+
+  toNotificationChannelPublic(channel, boundMonitorIds = null) {
+    if (!channel) return null;
+    const idsList = boundMonitorIds ?? this.database.listMonitors()
+      .filter((monitor) => Array.isArray(monitor.notificationChannelIds) && monitor.notificationChannelIds.includes(channel.id))
+      .map((monitor) => monitor.id);
+    const cfg = channel.config || {};
+    let publicConfig = {};
+    if (channel.type === "telegram") {
+      publicConfig = {
+        chatId: cfg.chatId || "",
+        botTokenConfigured: Boolean(cfg.botTokenCipher),
+        botTokenInvalid: this.isInvalidCipher(cfg.botTokenCipher),
+      };
+    } else if (channel.type === "bark") {
+      publicConfig = {
+        server: cfg.server || "",
+        group: cfg.group || "SubMonitor",
+        keyConfigured: Boolean(cfg.keyCipher),
+        keyInvalid: this.isInvalidCipher(cfg.keyCipher),
+      };
+    } else if (channel.type === "email") {
+      publicConfig = {
+        smtpHost: cfg.smtpHost || "",
+        smtpPort: cfg.smtpPort || 465,
+        smtpUser: cfg.smtpUser || "",
+        from: cfg.from || "",
+        to: cfg.to || "",
+        smtpPassConfigured: Boolean(cfg.smtpPassCipher),
+        smtpPassInvalid: this.isInvalidCipher(cfg.smtpPassCipher),
+      };
+    } else if (channel.type === "webhook") {
+      publicConfig = {
+        url: cfg.url || "",
+        format: cfg.format || "json",
+        secretConfigured: Boolean(cfg.secretCipher),
+        secretInvalid: this.isInvalidCipher(cfg.secretCipher),
+      };
+    }
+    return {
+      id: channel.id,
+      name: channel.name,
+      type: channel.type,
+      enabled: Boolean(channel.enabled),
+      isDefault: Boolean(channel.isDefault),
+      events: Array.isArray(channel.events) ? channel.events : [...DEFAULT_NOTIFY_EVENTS],
+      config: publicConfig,
+      boundMonitorIds: idsList,
+      boundMonitorCount: idsList.length,
+      createdAt: channel.createdAt,
+      updatedAt: channel.updatedAt,
+    };
+  }
+
+  listNotificationChannelsPublic() {
+    const boundMap = new Map();
+    for (const monitor of this.database.listMonitors()) {
+      for (const channelId of monitor.notificationChannelIds || []) {
+        if (!boundMap.has(channelId)) boundMap.set(channelId, []);
+        boundMap.get(channelId).push(monitor.id);
+      }
+    }
+    return this.database.listNotificationChannels()
+      .map((channel) => this.toNotificationChannelPublic(channel, boundMap.get(channel.id) || []));
+  }
+
+  getNotificationChannelPrivate(id) {
+    const channel = this.database.getNotificationChannel(id);
+    if (!channel) throw new Error("通知渠道不存在");
+    return this.decryptChannel(channel);
+  }
+
+  createNotificationChannel(input = {}) {
+    const id = crypto.randomUUID();
+    const type = normalizeChannelType(input.type);
+    const name = normalizeName(input.name);
+    const enabled = input.enabled !== undefined ? Boolean(input.enabled) : true;
+    const isDefault = Boolean(input.isDefault);
+    const events = normalizeChannelEvents(input.events);
+    const config = this.normalizeChannelConfig(type, input.config || {}, {});
+    const saved = this.database.saveNotificationChannel({
+      id, name, type, enabled, isDefault, events, config,
+    });
+    return this.toNotificationChannelPublic(saved, []);
+  }
+
+  updateNotificationChannel(id, input = {}) {
+    const current = this.database.getNotificationChannel(id);
+    if (!current) throw new Error("通知渠道不存在");
+    const type = Object.hasOwn(input, "type") ? normalizeChannelType(input.type) : current.type;
+    if (type !== current.type) throw new Error("不支持修改已有渠道的类型，请新建渠道");
+    const name = normalizeName(Object.hasOwn(input, "name") ? input.name : current.name);
+    const enabled = Object.hasOwn(input, "enabled") ? Boolean(input.enabled) : current.enabled;
+    const isDefault = Object.hasOwn(input, "isDefault") ? Boolean(input.isDefault) : current.isDefault;
+    const events = Object.hasOwn(input, "events") ? normalizeChannelEvents(input.events) : current.events;
+    const config = Object.hasOwn(input, "config")
+      ? this.normalizeChannelConfig(type, input.config || {}, current.config || {})
+      : current.config;
+    const saved = this.database.saveNotificationChannel({
+      id, name, type, enabled, isDefault, events, config,
+    });
+    return this.toNotificationChannelPublic(saved);
+  }
+
+  deleteNotificationChannel(id) {
+    if (!this.database.getNotificationChannel(id)) throw new Error("通知渠道不存在");
+    for (const monitor of this.database.listMonitors()) {
+      if (Array.isArray(monitor.notificationChannelIds) && monitor.notificationChannelIds.includes(id)) {
+        this.database.saveMonitor(monitor.id, {
+          ...monitor,
+          notificationChannelIds: monitor.notificationChannelIds.filter((item) => item !== id),
+        });
+      }
+    }
+    return this.database.deleteNotificationChannel(id);
+  }
+
   isRunnable(config) {
-    return Boolean(config?.baseUrl && config?.sourceAccountId && config?.authSecret);
+    return Boolean(config && !config.siteMissing && config.baseUrl && config.sourceAccountId && config.authSecret);
   }
 
   forMonitor(id) {

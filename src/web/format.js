@@ -38,7 +38,6 @@ export function dayLabel(value, now = Date.now()) {
   return fmt({ month: "long", day: "numeric", weekday: "short" }).format(toDate(value));
 }
 
-/** "今天 14:20" / "明天 09:00" / "11月2日 周一 14:20" */
 export function friendlyTime(value, now = Date.now()) {
   const date = toDate(value);
   if (!date) return "--";
@@ -71,14 +70,6 @@ export function countdownParts(value, now = Date.now()) {
   };
 }
 
-export function shortDuration(value, now = Date.now()) {
-  const parts = countdownParts(value, now);
-  if (!parts) return "--";
-  if (parts.days) return `${parts.days} 天 ${parts.hours} 小时`;
-  if (parts.hours) return `${parts.hours} 小时 ${parts.minutes} 分`;
-  return `${Math.max(1, parts.minutes)} 分钟`;
-}
-
 export function seconds(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return "--";
@@ -100,7 +91,9 @@ export function money(value) {
 }
 
 const WINDOW_TEXT = { "5h": "5 小时", "7d": "7 天", primary: "主窗口", secondary: "次窗口" };
+const WINDOW_SHORT = { "5h": "5H", "7d": "7D", primary: "P1", secondary: "S2" };
 export function windowLabel(selector) { return WINDOW_TEXT[selector] || selector || "--"; }
+export function windowShort(selector) { return WINDOW_SHORT[selector] || String(selector || "--").toUpperCase(); }
 
 export function latestBySelector(snapshots) {
   const result = {};
@@ -108,7 +101,6 @@ export function latestBySelector(snapshots) {
   return result;
 }
 
-/** "今天" / "昨天" / "10月26日" — compact, for list rows */
 export function shortDay(value, now = Date.now()) {
   const label = dayLabel(value, now);
   if (["今天", "昨天", "明天", "未知日期"].includes(label)) return label;

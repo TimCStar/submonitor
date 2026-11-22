@@ -96,9 +96,22 @@ export class QuotaSharingService {
     this.emit = emit;
   }
 
+  resolveMonitorSite(monitor) {
+    if (!monitor?.siteId || typeof this.database.getSite !== "function") return monitor;
+    const site = this.database.getSite(monitor.siteId);
+    if (!site) return monitor;
+    return {
+      ...monitor,
+      baseUrl: site.baseUrl,
+      authSecretCipher: site.authSecretCipher,
+      provider: site.provider,
+      authType: site.authType,
+    };
+  }
+
   save(config, state) {
     // Do not republish data after configuration changes during upstream reads.
-    const current = this.database.getMonitor(config.id);
+    const current = this.resolveMonitorSite(this.database.getMonitor(config.id));
     if (!current || this.signature(current) !== this.signature(config)) return null;
     this.database.setSetting(`quota_sharing:${config.id}`, state);
     this.emit("quota-sharing", publicQuotaSharing(config, state));
@@ -162,8 +175,11 @@ export class QuotaSharingService {
           !Array.isArray(account.group_ids) || account.group_ids.length !== 1 || Number(account.group_ids[0]) !== groupId) {
         throw new Error("额度均分要求专用 OpenAI 订阅分组：分组仅绑定当前 OAuth 源账号，源账号也只能绑定此分组");
       }
-      if (this.database.listMonitors().some((m) => m.id !== config.id && m.quotaSharingEnabled &&
-          m.baseUrl === config.baseUrl && m.quotaSharingGroupId === groupId)) {
+      if (this.database.listMonitors().some((raw) => {
+          const m = this.resolveMonitorSite(raw);
+          return m.id !== config.id && m.quotaSharingEnabled &&
+            m.baseUrl === config.baseUrl && m.quotaSharingGroupId === groupId;
+      })) {
         throw new Error("该分组被多个监控任务管理，请保留一个额度均分任务");
       }
       const subscriptions = (await listActiveSubscriptions(client, groupId, { strict: true })).filter((sub) =>

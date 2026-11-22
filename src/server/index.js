@@ -155,6 +155,7 @@ function publicDashboard() {
     monitorWindows: monitor.monitorWindows,
     pollIntervalSeconds: monitor.pollIntervalSeconds,
     confirmationsRequired: monitor.confirmationsRequired,
+    usageAlertPercent: monitor.usageAlertPercent,
     dryRun: monitor.dryRun,
     enabled: monitor.enabled,
     targetAccountCount: monitor.targetAccountIds.length,
@@ -183,13 +184,15 @@ function adminDashboard() {
       runtime: schedulers.snapshot(monitor.id),
       quotaSharing: database.getSetting(`quota_sharing:${monitor.id}`),
     })),
+    sites: configStore.listSitesPublic(),
+    notificationChannels: configStore.listNotificationChannelsPublic(),
     events: database.listEventPayloads(100),
     audit: database.listAudit(200),
   };
 }
 
 function monitorRoute(pathname) {
-  const match = pathname.match(/^\/api\/monitors\/([^/]+)(?:\/(test|check|subscribers|notify-test|quota-sharing))?$/);
+  const match = pathname.match(/^\/api\/monitors\/([^/]+)(?:\/(test|check|subscribers|notify-test|quota-sharing|enabled|extract-site))?$/);
   return match ? { id: decodeURIComponent(match[1]), action: match[2] || null } : null;
 }
 
@@ -371,6 +374,149 @@ async function apiRoute(request, response, url) {
   }
   if (route && request.method === "GET" && route.action === "subscribers") {
     return sendData(response, await subscriberPreview(route.id, url.searchParams.get("refresh") === "1"));
+  }
+  if (route && request.method === "PATCH" && route.action === "enabled") {
+    const body = await readJson(request);
+    const monitor = configStore.setEnabled(route.id, body.enabled);
+    schedulers.configChanged(route.id);
+    database.addAudit("info", "monitor.toggled", monitor.enabled ? "Monitor enabled" : "Monitor paused", {
+      monitorId: route.id,
+      enabled: monitor.enabled,
+    });
+    emitUpdate("config", { monitorId: route.id, data: monitor });
+    return sendData(response, monitor);
+  }
+  if (route && request.method === "POST" && route.action === "extract-site") {
+    const body = await readJson(request);
+    const result = configStore.extractSiteFromMonitor(route.id, body);
+    database.addAudit("info", "site.extracted", "Site extracted from monitor configuration", {
+      monitorId: route.id,
+      siteId: result.site.id,
+      name: result.site.name,
+    });
+    emitUpdate("sites", { siteId: result.site.id });
+    emitUpdate("config", { monitorId: route.id, data: result.monitor });
+    return sendData(response, result);
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/sites") {
+    return sendData(response, configStore.listSitesPublic());
+  }
+  if (request.method === "POST" && url.pathname === "/api/sites") {
+    const site = configStore.createSite(await readJson(request));
+    database.addAudit("info", "site.created", "Site created", { siteId: site.id, name: site.name, provider: site.provider });
+    emitUpdate("sites", { siteId: site.id });
+    return sendData(response, site, 201);
+  }
+  const siteMatch = url.pathname.match(/^\/api\/sites\/([^/]+)(?:\/(test))?$/);
+  if (siteMatch) {
+    const siteId = decodeURIComponent(siteMatch[1]);
+    const action = siteMatch[2] || null;
+    if (request.method === "PUT" && !action) {
+      const result = configStore.updateSite(siteId, await readJson(request));
+      for (const monitorId of result.affectedMonitorIds) {
+        subscriberPreviewCache.delete(monitorId);
+        schedulers.configChanged(monitorId);
+        emitUpdate("config", { monitorId, data: configStore.getPublic(monitorId) });
+      }
+      database.addAudit("info", "site.updated", "Site updated", {
+        siteId,
+        affectedMonitors: result.affectedMonitorIds.length,
+        baselineChanged: result.baselineChanged,
+      });
+      emitUpdate("sites", { siteId });
+      return sendData(response, result);
+    }
+    if (request.method === "DELETE" && !action) {
+      const site = database.getSite(siteId);
+      configStore.deleteSite(siteId);
+      database.addAudit("warn", "site.deleted", "Site deleted", { siteId, name: site?.name || siteId });
+      emitUpdate("sites", { siteId });
+      return sendData(response, { deleted: true });
+    }
+    if (request.method === "POST" && action === "test") {
+      const body = await readJson(request);
+      const site = configStore.getSitePrivate(siteId);
+      const client = createBackendClient({ ...site, requestTimeoutSeconds: 30 });
+      const testAccountId = body.sourceAccountId || (database.listMonitors().find((item) => item.siteId === siteId)?.sourceAccountId ?? null);
+      if (site.provider === "cpr") {
+        if (!testAccountId) throw new Error("CPR 站点测试需要提供一个测试账号 ID");
+        const quota = await client.queryCodexQuota(testAccountId);
+        const snapshots = extractSnapshots(quota);
+        database.addAudit("info", "site.connection_test", "Site connection test succeeded", {
+          siteId,
+          provider: "cpr",
+          sourceAccountId: testAccountId,
+        });
+        return sendData(response, { ok: true, provider: "cpr", snapshots });
+      }
+      if (body.sourceAccountId) {
+        const quota = await client.queryCodexQuota(body.sourceAccountId);
+        const snapshots = extractSnapshots(quota);
+        database.addAudit("info", "site.connection_test", "Site connection test succeeded", {
+          siteId,
+          provider: "sub2api",
+          sourceAccountId: body.sourceAccountId,
+        });
+        return sendData(response, { ok: true, provider: "sub2api", snapshots });
+      }
+      const groups = await client.listGroups();
+      database.addAudit("info", "site.connection_test", "Site connection test succeeded", {
+        siteId,
+        provider: "sub2api",
+        groupCount: Array.isArray(groups) ? groups.length : 0,
+      });
+      return sendData(response, { ok: true, provider: "sub2api", groupCount: Array.isArray(groups) ? groups.length : 0 });
+    }
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/notification-channels") {
+    return sendData(response, configStore.listNotificationChannelsPublic());
+  }
+  if (request.method === "POST" && url.pathname === "/api/notification-channels") {
+    const channel = configStore.createNotificationChannel(await readJson(request));
+    database.addAudit("info", "notification_channel.created", "Notification channel created", {
+      channelId: channel.id,
+      name: channel.name,
+      type: channel.type,
+    });
+    emitUpdate("notifications", { channelId: channel.id });
+    return sendData(response, channel, 201);
+  }
+  const channelMatch = url.pathname.match(/^\/api\/notification-channels\/([^/]+)(?:\/(test))?$/);
+  if (channelMatch) {
+    const channelId = decodeURIComponent(channelMatch[1]);
+    const action = channelMatch[2] || null;
+    if (request.method === "PUT" && !action) {
+      const channel = configStore.updateNotificationChannel(channelId, await readJson(request));
+      database.addAudit("info", "notification_channel.updated", "Notification channel updated", {
+        channelId,
+        name: channel.name,
+        enabled: channel.enabled,
+      });
+      emitUpdate("notifications", { channelId });
+      return sendData(response, channel);
+    }
+    if (request.method === "DELETE" && !action) {
+      const channel = database.getNotificationChannel(channelId);
+      configStore.deleteNotificationChannel(channelId);
+      database.addAudit("warn", "notification_channel.deleted", "Notification channel deleted", {
+        channelId,
+        name: channel?.name || channelId,
+      });
+      emitUpdate("notifications", { channelId });
+      emitUpdate("config", { monitorId: null, data: null });
+      return sendData(response, { deleted: true });
+    }
+    if (request.method === "POST" && action === "test") {
+      const channel = configStore.getNotificationChannelPrivate(channelId);
+      await notifier.testNotificationChannel(channel);
+      database.addAudit("info", "notification_channel.test", "Notification channel test succeeded", {
+        channelId,
+        type: channel.type,
+      });
+      return sendData(response, { sent: true });
+    }
   }
   if (request.method === "GET" && url.pathname === "/api/connection-templates") {
     return sendData(response, configStore.listTemplatesPublic());

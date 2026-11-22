@@ -72,12 +72,12 @@ export async function sendTelegram({ botToken, chatId }, text, { fetchImpl = fet
   if (body.ok !== true) throw new Error(`Telegram API rejected the message: ${body.description || "unknown error"}`);
 }
 
-export async function sendBark({ server, key }, title, body, { fetchImpl = fetch } = {}) {
+export async function sendBark({ server, key, group = "SubMonitor" }, title, body, { fetchImpl = fetch } = {}) {
   const baseUrl = (server || DEFAULT_BARK_SERVER).replace(/\/+$/, "");
   const response = await fetchImpl(`${baseUrl}/push`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title, body, device_key: key, group: "SubMonitor" }),
+    body: JSON.stringify({ title, body, device_key: key, group: group || "SubMonitor" }),
   });
   if (!response.ok) throw new Error(`Bark API returned HTTP ${response.status}`);
   const result = await response.json().catch(() => ({}));
@@ -85,24 +85,75 @@ export async function sendBark({ server, key }, title, body, { fetchImpl = fetch
 }
 
 export async function sendEmail(config, subject, text, { transport } = {}) {
+  const host = config.emailSmtpHost ?? config.smtpHost;
+  const port = Number(config.emailSmtpPort ?? config.smtpPort ?? 465);
+  const user = config.emailSmtpUser ?? config.smtpUser;
+  const pass = config.emailSmtpPass ?? config.smtpPass;
+  const from = config.emailFrom ?? config.from ?? user;
+  const to = config.emailTo ?? config.to;
+
   const mailer = transport || (await import("nodemailer")).createTransport({
-    host: config.emailSmtpHost,
-    port: config.emailSmtpPort,
-    secure: config.emailSmtpPort === 465,
+    host,
+    port,
+    secure: port === 465,
     connectionTimeout: 20000,
     greetingTimeout: 20000,
     socketTimeout: 20000,
-    auth: config.emailSmtpUser ? { user: config.emailSmtpUser, pass: config.emailSmtpPass } : undefined,
+    auth: user ? { user, pass } : undefined,
   });
   try {
     await mailer.sendMail({
-      from: config.emailFrom,
-      to: config.emailTo,
+      from,
+      to,
       subject,
       text,
     });
   } finally {
     if (!transport && mailer.close) mailer.close();
+  }
+}
+
+export function buildWebhookPayload(format, title, text, meta = {}) {
+  const normalized = String(format || "json").toLowerCase();
+  if (normalized === "feishu") {
+    return { msg_type: "text", content: { text: `${title}\n${text}` } };
+  }
+  if (normalized === "dingtalk") {
+    const bulletLines = text.split("\n").map((line) => `- ${line}`).join("\n");
+    return { msgtype: "markdown", markdown: { title, text: `### ${title}\n\n${bulletLines}` } };
+  }
+  if (normalized === "wecom") {
+    return { msgtype: "markdown", markdown: { content: `### ${title}\n${text}` } };
+  }
+  if (normalized === "discord") {
+    return { content: `**${title}**\n${text}` };
+  }
+  return {
+    title,
+    text,
+    eventType: meta.eventType || "notification",
+    timestamp: new Date().toISOString(),
+    ...meta,
+  };
+}
+
+export async function sendWebhook({ url, format = "json", secret = "" }, title, text, meta = {}, { fetchImpl = fetch } = {}) {
+  const headers = { "Content-Type": "application/json" };
+  if (secret) headers.Authorization = `Bearer ${secret}`;
+  const response = await fetchImpl(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(buildWebhookPayload(format, title, text, meta)),
+  });
+  if (!response.ok) throw new Error(`Webhook API returned HTTP ${response.status}`);
+  const body = await response.json?.().catch(() => null);
+  if (body && typeof body === "object") {
+    if (Object.hasOwn(body, "code") && Number(body.code) !== 0 && Number(body.code) !== 200) {
+      throw new Error(`Webhook rejected payload: ${body.msg || body.message || body.code}`);
+    }
+    if (Object.hasOwn(body, "errcode") && Number(body.errcode) !== 0) {
+      throw new Error(`Webhook rejected payload: ${body.errmsg || body.errcode}`);
+    }
   }
 }
 
@@ -113,18 +164,52 @@ function isChannelConfigured(config, channel) {
   return false;
 }
 
+export async function sendToChannel(channel, title, text, meta = {}, { fetchImpl = fetch } = {}) {
+  const cfg = channel?.config || {};
+  if (channel.type === "telegram") {
+    if (!cfg.botToken || !cfg.chatId) throw new Error("Telegram 配置不完整");
+    await sendTelegram({ botToken: cfg.botToken, chatId: cfg.chatId }, `${title}\n\n${text}`, { fetchImpl });
+    return;
+  }
+  if (channel.type === "bark") {
+    if (!cfg.key) throw new Error("Bark 设备 Key 不能为空");
+    await sendBark({ server: cfg.server, key: cfg.key, group: cfg.group || "SubMonitor" }, title, text, { fetchImpl });
+    return;
+  }
+  if (channel.type === "email") {
+    if (!cfg.smtpHost || !cfg.to) throw new Error("邮件配置不完整");
+    await sendEmail(cfg, title, text);
+    return;
+  }
+  if (channel.type === "webhook") {
+    if (!cfg.url) throw new Error("Webhook 地址不能为空");
+    await sendWebhook(cfg, title, text, meta, { fetchImpl });
+    return;
+  }
+  throw new Error(`未知通知渠道：${channel?.type}`);
+}
+
 export function createNotifier({ fetchImpl = fetch } = {}) {
-  async function attempt(channel, request) {
+  async function attempt(channel, request, extra = {}) {
     try {
       await request();
-      return { channel, ok: true, error: null };
+      return { channel, ...extra, ok: true, error: null };
     } catch (error) {
-      return { channel, ok: false, error: error instanceof Error ? error.message : String(error) };
+      return { channel, ...extra, ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   }
 
-  async function dispatch(config, title, text) {
+  async function dispatch(config, title, text, eventType = null, meta = {}) {
     const results = [];
+    for (const channel of config.notificationChannels || []) {
+      if (channel.enabled === false) continue;
+      if (eventType && Array.isArray(channel.events) && !channel.events.includes(eventType)) continue;
+      results.push(await attempt(
+        channel.type,
+        () => sendToChannel(channel, title, text, { eventType, ...meta }, { fetchImpl }),
+        { channelId: channel.id, channelName: channel.name },
+      ));
+    }
     if (config.notifyTelegramEnabled && isChannelConfigured(config, "telegram")) {
       results.push(await attempt("telegram", () => sendTelegram(
         { botToken: config.telegramBotToken, chatId: config.telegramChatId },
@@ -149,20 +234,47 @@ export function createNotifier({ fetchImpl = fetch } = {}) {
   return {
     async notifyReset(config, event) {
       if (!config.notifyEnabled) return [];
-      return dispatch(config, buildResetTitle(event), buildResetText(event));
+      return dispatch(config, buildResetTitle(event), buildResetText(event), "reset", {
+        monitorId: event.monitorId,
+        monitorName: event.monitorName,
+        eventId: event.id,
+        window: event.window,
+        dryRun: event.dryRun,
+      });
     },
 
     async notifyUsageAlert(config, data) {
       if (!config.notifyEnabled) return [];
       const exhausted = data.kind === "exhausted";
+      const eventType = exhausted ? "exhausted" : "usage_alert";
       const title = exhausted ? buildExhaustedTitle(data.monitorName) : buildUsageAlertTitle(data.monitorName);
       const text = exhausted ? buildExhaustedText(data) : buildUsageAlertText(data);
-      return dispatch(config, title, text);
+      return dispatch(config, title, text, eventType, {
+        monitorName: data.monitorName,
+        selector: data.selector,
+        usedPercent: data.usedPercent,
+        threshold: data.threshold,
+      });
     },
 
     async notifyActionFailure(config, data) {
       if (!config.notifyEnabled) return [];
-      return dispatch(config, buildActionFailureTitle(data.monitorName), buildActionFailureText(data));
+      return dispatch(config, buildActionFailureTitle(data.monitorName), buildActionFailureText(data), "action_failure", {
+        monitorName: data.monitorName,
+        eventId: data.eventId,
+        action: data.action,
+        error: data.error,
+      });
+    },
+
+    async testNotificationChannel(channel) {
+      await sendToChannel(
+        channel,
+        "SubMonitor 测试",
+        "SubMonitor 测试消息：通知渠道配置正常",
+        { eventType: "test", channelName: channel.name },
+        { fetchImpl },
+      );
     },
 
     async testChannel(config, channel) {
