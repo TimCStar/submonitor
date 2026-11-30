@@ -80,6 +80,20 @@ test("automatic sharing applies reserved user-billed budget once per interval", 
   assert.equal(f.calls.usage, 1);
 });
 
+test("auto-sync writes any recommended change, including increases under 2%", async (t) => {
+  const same = fixture(t);
+  same.group.weekly_limit_usd = 900;
+  const skipped = await same.service.refresh(same.config, same.client);
+  assert.equal(skipped.status, "unchanged");
+  assert.deepEqual(same.calls.writes, []);
+
+  const bump = fixture(t);
+  bump.group.weekly_limit_usd = 890; // (900-890)/890 ≈ 1.12%, previously skipped on auto-sync
+  const applied = await bump.service.refresh(bump.config, bump.client);
+  assert.equal(applied.status, "applied");
+  assert.deepEqual(bump.calls.writes, [{ id: 11, limit: 900 }]);
+});
+
 test("turning reserve off allocates the full estimated budget", async (t) => {
   const f = fixture(t, { quotaSharingReserveEnabled: false });
   const result = await f.service.refresh(f.config, f.client);
