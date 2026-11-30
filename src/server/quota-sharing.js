@@ -221,11 +221,9 @@ export class QuotaSharingService {
       }
       const current = this.configStore.getPrivate();
       if (this.signature(current) !== this.signature(config)) return null;
-      const change = state.currentWeeklyLimitUsd === null || state.currentWeeklyLimitUsd <= 0 ? Infinity
-        : Math.abs(state.recommendedWeeklyLimitUsd - state.currentWeeklyLimitUsd) / state.currentWeeklyLimitUsd;
-      // Filter small increases, but immediately apply budget reductions.
-      if (state.currentWeeklyLimitUsd === state.recommendedWeeklyLimitUsd ||
-          (!manual && state.recommendedWeeklyLimitUsd > state.currentWeeklyLimitUsd && change < 0.02)) {
+      // Apply any computed change, including automatic upward adjustments under 2%.
+      // Only skip when the recommended cap is unchanged.
+      if (state.currentWeeklyLimitUsd === state.recommendedWeeklyLimitUsd) {
         state.status = "unchanged";
         state.note = "当前统一周上限已接近均分结果";
       } else {
